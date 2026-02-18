@@ -14,7 +14,7 @@ import { LanguageSelector } from "@/components/condo/LanguageSelector";
 import { generateFilledPDF, printPDF, downloadPDF } from "@/services/pdfGenerator";
 import Layout from "@/components/layout/Layout";
 import Breadcrumb from "@/components/layout/Breadcrumb";
-import { ArrowLeft, ArrowRight, Save, Plus, Trash2, CheckCircle2, Printer, AlertCircle, CalendarIcon } from "lucide-react";
+import { ArrowLeft, ArrowRight, Save, Plus, Trash2, CheckCircle2, Printer, AlertCircle, CalendarIcon, Upload, FileText, Eye, X, Unlock, Search, Loader2 } from "lucide-react";
 import { Calendar } from "@/components/ui/calendar";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -23,7 +23,8 @@ import { cn } from "@/lib/utils";
 import { getGuidance, identifyMissingFields, trackUserAction, UserContext } from "@/services/azureAIAgent";
 import { formatPhoneNumber, isValidPhoneNumber, isValidEmail, isValidZipCode, validateCityState, validateAddress, isValidBankAccountNumber, type AddressValidationResult } from "@/utils/validation";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
-import { getConfirmationNumber, generateConfirmationNumber, saveConfirmationNumber } from "@/utils/confirmationNumber";
+import { getConfirmationNumber, generateConfirmationNumber, saveConfirmationNumber, isApplicationSubmitted, setApplicationSubmitted, clearApplicationSubmitted, validateUnlockCode } from "@/utils/confirmationNumber";
+import { searchHoaAssociations, isSunbizConfigured, type SunbizFiling } from "@/services/sunbizApi";
 
 // Application steps based on the official PDF form structure
 const STEPS = [
@@ -31,9 +32,40 @@ const STEPS = [
   "employment",     // Employment Information (for all 18+)
   "financials",     // Household Income, Assets and Asset Income, Liabilities (consolidated)
   "property",     // Property & HOA Information, Insurance, Liens, etc.
-  "scope",        // Scope of Work description
+  "scope",        // Scope of Work description + document uploads
   "signatures",   // All signatures and consents
 ];
+
+// Document type config: step (1=Family, 3=Financials, 4=Property, 5=Scope), sectionLabel for subsection heading
+type DocStep = 1 | 3 | 4 | 5;
+const DOC_TYPE_CONFIG: { id: string; label: string; step: DocStep; sectionLabel?: string }[] = [
+  // Step 1 - Family: Identity documents (after Contact info)
+  { id: "fl_dl_or_state_id", label: "Valid Florida driver's license or State ID card for adults", step: 1, sectionLabel: "docs.sectionIdentity" },
+  { id: "citizenship_residency", label: "Proof of US citizenship or current permanent legal residency", step: 1, sectionLabel: "docs.sectionIdentity" },
+  { id: "ssn_cards", label: "Copy of social security cards for applicant and co-applicant only", step: 1, sectionLabel: "docs.sectionIdentity" },
+  // Step 1 - Family: Household member documents (after Household Roster)
+  { id: "birth_certificates", label: "Birth certificates for all household members regardless of age. No birth cards accepted", step: 1, sectionLabel: "docs.sectionHousehold" },
+  // Step 3 - Financials
+  { id: "paystubs_income", label: "Last four paystubs, unemployment compensation, valid social security award letter and evidence of pensions, child support/alimony payments; if applicable", step: 3, sectionLabel: "docs.sectionIncome" },
+  { id: "bank_statements", label: "Most current 3 months bank statements for all accounts; must reflect monthly balances", step: 3, sectionLabel: "docs.sectionBank" },
+  { id: "tax_returns", label: "Last 2 years Federal Income Tax Returns including W-2s, all pages and schedules", step: 3, sectionLabel: "docs.sectionTax" },
+  // Step 4 - Property
+  { id: "warranty_deed", label: "Warranty Deed, Quit Claim Deed or other evidence of ownership of the property", step: 4, sectionLabel: "docs.sectionOwnership" },
+  { id: "mortgage_statement", label: "Mortgage payment must be current and provide copy of current mortgage statement. No coupons accepted", step: 4, sectionLabel: "docs.sectionOwnership" },
+  { id: "hoa_fees", label: "Copy of current HOA Fees", step: 4, sectionLabel: "docs.sectionHOA" },
+  { id: "utility_bills", label: "Copy of last utility bills (electric and water bill)", step: 4, sectionLabel: "docs.sectionUtility" },
+  // Step 5 - Scope (additional required)
+  { id: "ssa_1099", label: "Current SSA-1099 form", step: 5, sectionLabel: "docs.sectionAdditional" },
+  { id: "hazard_flood_insurance", label: "Proof of hazard insurance, flood insurance; if applicable", step: 5, sectionLabel: "docs.sectionAdditional" },
+  { id: "bankruptcy", label: "Copy of Discharged Bankruptcy including all schedules and pages; if applicable", step: 5, sectionLabel: "docs.sectionAdditional" },
+  { id: "divorce_death_cert", label: "Divorce Decree and/or Death Certificate; if applicable", step: 5, sectionLabel: "docs.sectionAdditional" },
+];
+
+const getDocTypesByStep = (step: DocStep) => DOC_TYPE_CONFIG.filter((d) => d.step === step);
+
+const MAX_OTHER_DOCUMENTS = 10;
+const MAX_FILE_SIZE_MB = 5;
+const MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
 
 interface EligibilityData {
   householdSize: number;
@@ -46,9 +78,16 @@ interface EligibilityData {
 interface ApplicationWizardProps {
   onBack: () => void;
   eligibilityData?: EligibilityData | null;
+  /** When true, renders without site Layout (Header/Nav/Footer) for embedding in other pages or iframes */
+  standalone?: boolean;
 }
 
-const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) => {
+type ApplicationPhase = 'filling' | 'review' | 'submitted';
+
+const ApplicationWizard = ({ onBack, eligibilityData, standalone = false }: ApplicationWizardProps) => {
+  const [applicationPhase, setApplicationPhase] = useState<ApplicationPhase>(() =>
+    isApplicationSubmitted() ? 'submitted' : 'filling'
+  );
   const [currentStep, setCurrentStep] = useState(1);
   const [familySubStep, setFamilySubStep] = useState(1); // Sub-steps within Step 1 (Family): 1=Name, 2=Address, 3=Employment, 4=Household Size, 5=Household Roster, 6=Household Employment
   const [currentHouseholdMemberIndex, setCurrentHouseholdMemberIndex] = useState(0); // For iterating through household members
@@ -71,6 +110,12 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
   const [birthDateErrors, setBirthDateErrors] = useState<Record<string, string>>({});
   const [calendarOpen, setCalendarOpen] = useState<Record<string, boolean>>({});
   const [birthDateInputs, setBirthDateInputs] = useState<Record<string, string>>({});
+  const [unlockCodeInput, setUnlockCodeInput] = useState("");
+  const [unlockError, setUnlockError] = useState("");
+  const [hoaLookupOpen, setHoaLookupOpen] = useState(false);
+  const [hoaLookupLoading, setHoaLookupLoading] = useState(false);
+  const [hoaLookupResults, setHoaLookupResults] = useState<SunbizFiling[]>([]);
+  const [hoaLookupError, setHoaLookupError] = useState("");
   
   // Household member interface
   interface HouseholdMember {
@@ -82,12 +127,30 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
     last4SSN: string;
   }
 
+  // Migrate old single-object requiredDocuments to array format
+  const migrateRequiredDocuments = (raw: Record<string, unknown> | undefined): Record<string, Array<{ fileName: string; fileSize: number; mimeType: string; dataBase64: string; note: string }>> => {
+    if (!raw || typeof raw !== "object") return {};
+    const result: Record<string, Array<{ fileName: string; fileSize: number; mimeType: string; dataBase64: string; note: string }>> = {};
+    for (const [key, val] of Object.entries(raw)) {
+      if (Array.isArray(val)) {
+        result[key] = val as Array<{ fileName: string; fileSize: number; mimeType: string; dataBase64: string; note: string }>;
+      } else if (val && typeof val === "object" && "dataBase64" in val) {
+        result[key] = [val as { fileName: string; fileSize: number; mimeType: string; dataBase64: string; note: string }];
+      }
+    }
+    return result;
+  };
+
   // Load saved data from localStorage
   const loadSavedData = () => {
     try {
       const saved = localStorage.getItem('condo_application_data');
       if (saved) {
-        return JSON.parse(saved);
+        const parsed = JSON.parse(saved);
+        if (parsed?.requiredDocuments) {
+          parsed.requiredDocuments = migrateRequiredDocuments(parsed.requiredDocuments);
+        }
+        return parsed;
       }
     } catch (error) {
       console.error('Error loading saved data:', error);
@@ -228,6 +291,10 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
     floodInsurancePolicyNumber: savedData?.floodInsurancePolicyNumber || "",
     // Scope of Work
     scopeOfWork: savedData?.scopeOfWork || "",
+    // Required documents (keyed by doc type id): array of files per type for multi-upload
+    requiredDocuments: savedData?.requiredDocuments || {} as Record<string, Array<{ fileName: string; fileSize: number; mimeType: string; dataBase64: string; note: string }>>,
+    // Other documents (up to 10): user-defined tag + file + note
+    otherDocuments: savedData?.otherDocuments || [] as Array<{ id: string; tag: string; fileName: string; fileSize: number; mimeType: string; dataBase64: string; note: string }>,
   });
 
   // Auto-calculate household size based on eligibility data, applicant and co-applicant
@@ -510,8 +577,8 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
   const handlePrintStep = async (stepNumber: number) => {
     try {
       toast({
-        title: "Generating PDF...",
-        description: "Please wait while we prepare your document.",
+        title: t("wizard.toastGeneratingPdf"),
+        description: t("wizard.toastGeneratingPdfDesc"),
       });
 
       const pdfBytes = await generateFilledPDF(formData as any, language);
@@ -533,54 +600,108 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
       downloadPDF(pdfBytes, filename);
       
       toast({
-        title: "PDF generated",
-        description: "Your document has been downloaded.",
+        title: t("wizard.toastPdfGenerated"),
+        description: t("wizard.toastPdfDownloaded"),
       });
     } catch (error) {
       console.error('Error generating PDF:', error);
       toast({
-        title: "Error generating PDF",
-        description: error instanceof Error ? error.message : "Please try again later.",
+        title: t("wizard.toastPdfError"),
+        description: error instanceof Error ? error.message : t("wizard.toastPdfError"),
         variant: "destructive",
       });
     }
   };
 
-  // Generate and print complete application
-  const handlePrintComplete = async () => {
-    // Check if all steps are completed
+  // Step labels for "missing steps" message
+  const getStepLabel = (stepNum: number) => {
+    switch (stepNum) {
+      case 1: return t("wizard.stepYourInfo");
+      case 2: return t("wizard.stepEmployment");
+      case 3: return t("wizard.stepFinancials");
+      case 4: return t("wizard.stepProperty");
+      case 5: return t("wizard.stepScope");
+      case 6: return t("wizard.stepSign");
+      default: return `Step ${stepNum}`;
+    }
+  };
+
+  // Complete Application: go to consolidated review (replaces Print Complete)
+  const handleCompleteApplication = () => {
     if (completedSteps.size !== STEPS.length) {
+      const incomplete = STEPS.map((_, i) => i + 1).filter((n) => !completedSteps.has(n));
+      const missingList = incomplete.map((n) => `${t("app.step")} ${n} (${getStepLabel(n)})`).join(", ");
       toast({
-        title: "Complete all steps first",
-        description: "Please complete all steps before printing the full application.",
+        title: t("wizard.toastAlmostThere"),
+        description: `${t("wizard.toastMissingSteps")} ${missingList}`,
         variant: "destructive",
       });
+      // Navigate to first incomplete step so user knows where to go
+      setCurrentStep(incomplete[0]);
+      window.scrollTo({ top: 0, behavior: "smooth" });
       return;
     }
+    setApplicationPhase('review');
+  };
 
+  // Submit application: lock and show confirmation number
+  const handleSubmitApplication = () => {
+    let confirmationNumber = getConfirmationNumber();
+    if (!confirmationNumber) {
+      confirmationNumber = generateConfirmationNumber();
+      saveConfirmationNumber(confirmationNumber);
+    }
+    setApplicationSubmitted();
+    setApplicationPhase('submitted');
+    toast({
+      title: t("wizard.submittedTitle"),
+      description: `${t("wizard.confirmationNumber")}: ${confirmationNumber}`,
+    });
+  };
+
+  // Back from review to editing
+  const handleBackToEdit = () => {
+    setApplicationPhase('filling');
+  };
+
+  // Unlock application with staff code
+  const handleUnlock = () => {
+    setUnlockError("");
+    if (validateUnlockCode(unlockCodeInput)) {
+      clearApplicationSubmitted();
+      setUnlockCodeInput("");
+      setApplicationPhase('filling');
+      toast({
+        title: t("wizard.reviewBackToEdit"),
+        description: "You can now edit your application and resubmit.",
+      });
+    } else {
+      setUnlockError("Invalid code. Please check the code sent to you by staff.");
+    }
+  };
+
+  // HOA lookup via Sunbiz API
+  const handleHoaLookup = async () => {
+    const city = formData.city?.trim();
+    const zip = formData.zipCode?.trim();
+    if (!city) {
+      toast({ title: t("hoa.lookupError"), description: t("hoa.lookupNeedAddress"), variant: "destructive" });
+      return;
+    }
+    setHoaLookupError("");
+    setHoaLookupLoading(true);
+    setHoaLookupOpen(true);
     try {
-      toast({
-        title: "Generating complete application...",
-        description: "Please wait while we prepare your document.",
-      });
-
-      const pdfBytes = await generateFilledPDF(formData as any, language);
-      const filename = `Condo-Special-Assessment-Application-Complete-${language}.pdf`;
-      
-      // Download the PDF
-      downloadPDF(pdfBytes, filename);
-      
-      toast({
-        title: "Application PDF generated",
-        description: "Your complete application has been downloaded.",
-      });
-    } catch (error) {
-      console.error('Error generating PDF:', error);
-      toast({
-        title: "Error generating PDF",
-        description: error instanceof Error ? error.message : "Please try again later.",
-        variant: "destructive",
-      });
+      const results = await searchHoaAssociations({ city, state: formData.state || "FL", zip, limit: 30 });
+      setHoaLookupResults(results);
+      if (results.length === 0) {
+        setHoaLookupError(t("hoa.lookupNoResults"));
+      }
+    } catch (err) {
+      setHoaLookupError(err instanceof Error ? err.message : t("hoa.lookupError"));
+      setHoaLookupResults([]);
+    } finally {
+      setHoaLookupLoading(false);
     }
   };
 
@@ -895,8 +1016,8 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
         }, 100);
       } else {
         toast({
-          title: "Almost there! 🎯",
-          description: "Please fill in all the required fields before we can move forward. You're doing great!",
+          title: t("wizard.toastAlmostThere"),
+          description: t("wizard.toastFillRequired"),
           variant: "destructive",
         });
         window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -931,15 +1052,14 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
     if (currentStep < STEPS.length) {
       setCurrentStep(currentStep + 1);
       toast({
-        title: "Excellent progress! 🎉",
+        title: t("wizard.toastAlmostThere"),
         description: `You've completed "${stepNames[currentStep]}"! Your progress has been saved. Let's continue to the next step.`,
       });
-      // Scroll to top
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } else {
       toast({
-        title: "Congratulations! 🎊",
-        description: "You've completed all steps! Your application is ready to submit. Amazing work!",
+        title: t("wizard.toastAlmostThere"),
+        description: t("wizard.toastAllComplete"),
       });
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
@@ -964,32 +1084,32 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
       // Validate name, contact, and demographics
       if (!formData.applicantFirstName || !formData.applicantLastName) {
         toast({
-          title: "Almost there! 🎯",
-          description: "Please enter your first and last name to continue.",
+          title: t("wizard.toastAlmostThere"),
+          description: t("wizard.toastEnterName"),
           variant: "destructive",
         });
         return;
       }
       if (!formData.primaryPhone || !isValidPhoneNumber(formData.primaryPhone)) {
         toast({
-          title: "Almost there! 🎯",
-          description: "Please enter a valid phone number.",
+          title: t("wizard.toastAlmostThere"),
+          description: t("wizard.toastValidPhone"),
           variant: "destructive",
         });
         return;
       }
       if (!formData.email || !isValidEmail(formData.email)) {
         toast({
-          title: "Almost there! 🎯",
-          description: "Please enter a valid email address.",
+          title: t("wizard.toastAlmostThere"),
+          description: t("wizard.toastValidEmail"),
           variant: "destructive",
         });
         return;
       }
       if (!formData.maritalStatus || !formData.sex || formData.ethnicity.length === 0) {
         toast({
-          title: "Almost there! 🎯",
-          description: "Please complete all demographic information.",
+          title: t("wizard.toastAlmostThere"),
+          description: t("wizard.toastCompleteDemographic"),
           variant: "destructive",
         });
         return;
@@ -999,8 +1119,8 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
       // Validate address
       if (!formData.streetAddress || !formData.city || !formData.state || !formData.zipCode) {
         toast({
-          title: "Almost there! 🎯",
-          description: "Please complete your address information to continue.",
+          title: t("wizard.toastAlmostThere"),
+          description: t("wizard.toastCompleteAddress"),
           variant: "destructive",
         });
         return;
@@ -1018,8 +1138,8 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
               !current.employerAddress || !current.employerPhone || !current.timeEmployed || 
               !current.employmentType || !current.payRate || !current.payFrequency || !current.annualIncome) {
             toast({
-              title: "Almost there! 🎯",
-              description: "Please complete all employment information.",
+              title: t("wizard.toastAlmostThere"),
+              description: t("wizard.toastCompleteEmployment"),
               variant: "destructive",
             });
             return;
@@ -1031,8 +1151,8 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
       // Validate household size
       if (!formData.householdSize || parseInt(formData.householdSize) < 1) {
         toast({
-          title: "Almost there! 🎯",
-          description: "Please tell us how many people are in your household.",
+          title: t("wizard.toastAlmostThere"),
+          description: t("wizard.toastHouseholdSize"),
           variant: "destructive",
         });
         return;
@@ -1061,7 +1181,7 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
       const currentMember = formData.householdMembers[currentHouseholdMemberIndex];
       if (!currentMember.name || !currentMember.birthDate || !currentMember.relationship || !currentMember.last4SSN || currentMember.last4SSN.length !== 4) {
         toast({
-          title: "Almost there! 🎯",
+          title: t("wizard.toastAlmostThere"),
           description: `Please complete all information for ${currentMember.name || "this household member"}.`,
           variant: "destructive",
         });
@@ -1095,7 +1215,7 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
               !current.employerAddress || !current.employerPhone || !current.timeEmployed || 
               !current.employmentType || !current.payRate || !current.payFrequency || !current.annualIncome) {
             toast({
-              title: "Almost there! 🎯",
+              title: t("wizard.toastAlmostThere"),
               description: `Please complete all employment information for ${currentAdult.name || "this household member"}.`,
               variant: "destructive",
             });
@@ -1109,11 +1229,11 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
       } else {
         // All sub-steps completed, move to Step 2
         setCurrentStep(2);
-        setFamilySubStep(1); // Reset for next time
+        setFamilySubStep(1);
         setCurrentHouseholdMemberIndex(0);
         toast({
-          title: "Excellent progress! 🎉",
-          description: "You've completed the Family section! Let's continue to Employment Details.",
+          title: t("wizard.toastAlmostThere"),
+          description: t("wizard.toastFamilyComplete"),
         });
         window.scrollTo({ top: 0, behavior: 'smooth' });
       }
@@ -1127,8 +1247,8 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
       setCurrentStep(step);
     } else {
       toast({
-        title: "Let's take it step by step",
-        description: "Please complete the previous steps first. We'll get there together!",
+        title: t("wizard.toastAlmostThere"),
+        description: t("wizard.toastFillRequired"),
         variant: "destructive",
       });
     }
@@ -1137,19 +1257,133 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
   const handleSaveDraft = () => {
     saveData(formData);
     toast({
-      title: "Draft saved",
-      description: "Your application has been saved. You can resume anytime.",
+      title: t("app.saveDraft"),
+      description: t("wizard.toastDraftSaved"),
     });
+  };
+
+  // Read file as base64 for document uploads (persisted in draft)
+  const readFileAsBase64 = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      if (file.size > MAX_FILE_SIZE_BYTES) {
+        reject(new Error(`File must be under ${MAX_FILE_SIZE_MB} MB`));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = reader.result as string;
+        resolve(result.split(",")[1] || result);
+      };
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+
+  const setRequiredDocument = async (docId: string, file: File | null, note: string, index?: number) => {
+    if (!file) {
+      if (index !== undefined) {
+        setFormData(prev => {
+          const arr = prev.requiredDocuments[docId] || [];
+          const next = arr.filter((_, i) => i !== index);
+          return { ...prev, requiredDocuments: { ...prev.requiredDocuments, [docId]: next } };
+        });
+      } else {
+        setFormData(prev => {
+          const next = { ...prev.requiredDocuments };
+          delete next[docId];
+          return { ...prev, requiredDocuments: next };
+        });
+      }
+      return;
+    }
+    try {
+      const dataBase64 = await readFileAsBase64(file);
+      const entry = { fileName: file.name, fileSize: file.size, mimeType: file.type || "application/octet-stream", dataBase64, note };
+      setFormData(prev => {
+        const arr = prev.requiredDocuments[docId] || [];
+        const next = index !== undefined ? [...arr.slice(0, index), entry, ...arr.slice(index + 1)] : [...arr, entry];
+        return { ...prev, requiredDocuments: { ...prev.requiredDocuments, [docId]: next } };
+      });
+    } catch (err) {
+      toast({ title: t("wizard.toastPdfError"), description: err instanceof Error ? err.message : "Upload failed", variant: "destructive" });
+    }
+  };
+
+  const updateRequiredDocumentNote = (docId: string, index: number, note: string) => {
+    setFormData(prev => {
+      const arr = prev.requiredDocuments[docId] || [];
+      const next = arr.map((item, i) => i === index ? { ...item, note } : item);
+      return { ...prev, requiredDocuments: { ...prev.requiredDocuments, [docId]: next } };
+    });
+  };
+
+  const removeRequiredDocument = (docId: string, index: number) => {
+    setFormData(prev => {
+      const arr = prev.requiredDocuments[docId] || [];
+      const next = arr.filter((_, i) => i !== index);
+      const docs = { ...prev.requiredDocuments };
+      if (next.length === 0) delete docs[docId];
+      else docs[docId] = next;
+      return { ...prev, requiredDocuments: docs };
+    });
+  };
+
+  const addOtherDocument = () => {
+    if ((formData.otherDocuments?.length ?? 0) >= MAX_OTHER_DOCUMENTS) return;
+    setFormData(prev => ({
+      ...prev,
+      otherDocuments: [...(prev.otherDocuments || []), { id: `other-${Date.now()}`, tag: "", fileName: "", fileSize: 0, mimeType: "", dataBase64: "", note: "" }],
+    }));
+  };
+
+  const setOtherDocument = async (index: number, updates: { tag?: string; file?: File | null; note?: string }) => {
+    const current = formData.otherDocuments?.[index];
+    if (!current) return;
+    if (updates.file !== undefined) {
+      if (!updates.file) {
+        setFormData(prev => ({
+          ...prev,
+          otherDocuments: prev.otherDocuments.map((d, i) => i === index ? { ...d, fileName: "", fileSize: 0, mimeType: "", dataBase64: "", note: updates.note ?? d.note } : d),
+        }));
+        return;
+      }
+      try {
+        const dataBase64 = await readFileAsBase64(updates.file);
+        setFormData(prev => ({
+          ...prev,
+          otherDocuments: prev.otherDocuments.map((d, i) =>
+            i === index
+              ? { ...d, fileName: updates.file!.name, fileSize: updates.file!.size, mimeType: updates.file!.type || "application/octet-stream", dataBase64, tag: updates.tag ?? d.tag, note: updates.note ?? d.note }
+              : d
+          ),
+        }));
+      } catch (err) {
+        toast({ title: t("wizard.toastPdfError"), description: err instanceof Error ? err.message : "Upload failed", variant: "destructive" });
+      }
+      return;
+    }
+    setFormData(prev => ({
+      ...prev,
+      otherDocuments: prev.otherDocuments.map((d, i) => i === index ? { ...d, ...updates } : d),
+    }));
+  };
+
+  const removeOtherDocument = (id: string) => {
+    setFormData(prev => ({ ...prev, otherDocuments: prev.otherDocuments.filter(d => d.id !== id) }));
+  };
+
+  const viewDocument = (dataBase64: string, mimeType: string, fileName: string) => {
+    const dataUrl = `data:${mimeType};base64,${dataBase64}`;
+    window.open(dataUrl, "_blank", "noopener,noreferrer");
   };
 
   const progress = (currentStep / STEPS.length) * 100;
 
-  return (
-    <Layout showSidebar={false}>
+  const content = (
+    <>
       <Breadcrumb
         items={[
-          { label: "Housing and Community Development", href: "/" },
-          { label: "Condo Special Assessment Program", href: "/condo-program" },
+          { label: t("condo.breadcrumbHCD"), href: "/" },
+          { label: t("condo.breadcrumbProgram"), href: "/condo-program" },
           { label: t("app.welcome") },
         ]}
       />
@@ -1158,14 +1392,16 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
         <div className="gov-container">
           <div className="mb-4">
             <h1 className="text-2xl font-bold text-gray-900 dark:text-white mb-1">
-              Condo Special Assessment Loan Application
+              {t("wizard.appTitle")}
             </h1>
             <p className="text-sm text-gray-600 dark:text-gray-300">
-              We're here to help you through this process. Your information is automatically saved as you go.
+              {t("wizard.appSubtitle")}
             </p>
           </div>
           
-          {/* Progress Steps - More Engaging */}
+          {/* Progress Steps - More Engaging (hidden in review/submitted) */}
+          {applicationPhase === 'filling' && (
+          <>
           <div className="flex items-center justify-between mb-4">
             <div className="flex-1 flex items-center gap-1">
               {STEPS.map((step, index) => {
@@ -1205,12 +1441,12 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
                         text-xs mt-1 text-center max-w-[60px] leading-tight
                         ${isActive ? 'font-semibold text-blue-600' : 'text-gray-500'}
                       `}>
-                        {stepNumber === 1 ? 'Your Info' :
-                         stepNumber === 2 ? 'Employment' :
-                         stepNumber === 3 ? 'Financials' :
-                         stepNumber === 4 ? 'Property' :
-                         stepNumber === 5 ? 'Scope' :
-                         'Sign'}
+                        {stepNumber === 1 ? t("wizard.stepYourInfo") :
+                         stepNumber === 2 ? t("wizard.stepEmployment") :
+                         stepNumber === 3 ? t("wizard.stepFinancials") :
+                         stepNumber === 4 ? t("wizard.stepProperty") :
+                         stepNumber === 5 ? t("wizard.stepScope") :
+                         t("wizard.stepSign")}
                       </span>
                     </div>
                     {stepNumber < STEPS.length && (
@@ -1234,11 +1470,13 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
           {/* Progress Bar */}
           <div className="mt-2">
             <div className="flex items-center justify-between text-xs text-gray-600 dark:text-gray-400 mb-1">
-              <span>Your progress</span>
-              <span className="font-semibold">{Math.round(progress)}% Complete</span>
+              <span>{t("wizard.yourProgress")}</span>
+              <span className="font-semibold">{Math.round(progress)}{t("wizard.percentComplete")}</span>
             </div>
             <Progress value={progress} className="h-2" />
           </div>
+          </>
+          )}
         </div>
       </section>
 
@@ -1254,92 +1492,276 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
               className="transition-all duration-200 hover:scale-105"
             >
               <ArrowLeft className="mr-2 h-4 w-4" />
-              Back to Program Info
+              {t("wizard.backToProgram")}
             </Button>
             <div className="flex gap-3">
-              {currentStep === 1 && (
-                <Button 
-                  variant="outline" 
-                  onClick={() => handlePrintStep(1)}
-                  className="transition-all duration-200 hover:scale-105"
-                >
-                  <Printer className="mr-2 h-4 w-4" />
-                  Print Step 1 PDF
-                </Button>
+              {applicationPhase === 'review' && (
+                <>
+                  <Button variant="outline" onClick={handleBackToEdit} className="transition-all duration-200 hover:scale-105">
+                    <ArrowLeft className="mr-2 h-4 w-4" />
+                    {t("wizard.reviewBackToEdit")}
+                  </Button>
+                  <Button onClick={handleSubmitApplication} className="transition-all duration-200 hover:scale-105">
+                    <CheckCircle2 className="mr-2 h-4 w-4" />
+                    {t("wizard.submitApplication")}
+                  </Button>
+                </>
               )}
-              <Button 
-                variant="ghost" 
-                onClick={handleSaveDraft}
-                className="transition-all duration-200 hover:scale-105"
-              >
-                <Save className="mr-2 h-4 w-4" />
-                Save Draft
-              </Button>
-              {currentStep > 1 && (
-                <Button 
-                  variant="outline" 
-                  onClick={handlePrev}
-                  className="transition-all duration-200 hover:scale-105"
-                >
-                  {t("app.previous")}
-                </Button>
-              )}
-              {currentStep < STEPS.length ? (
-                <Button 
-                  onClick={(e) => {
-                    if (!validateStep(currentStep)) {
-                      // For Employment step, show inline guidance
-                      if (currentStep === 2) {
-                        setShowEmploymentGuidance(true);
-                        setTimeout(() => {
-                          const guidanceElement = document.getElementById('employment-guidance-message');
-                          if (guidanceElement) {
-                            guidanceElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              {applicationPhase === 'filling' && (
+                <>
+                  {currentStep === 1 && (
+                    <Button variant="outline" onClick={() => handlePrintStep(1)} className="transition-all duration-200 hover:scale-105">
+                      <Printer className="mr-2 h-4 w-4" />
+                      {t("wizard.printStep1")}
+                    </Button>
+                  )}
+                  <Button variant="ghost" onClick={handleSaveDraft} className="transition-all duration-200 hover:scale-105">
+                    <Save className="mr-2 h-4 w-4" />
+                    {t("app.saveDraft")}
+                  </Button>
+                  {currentStep > 1 && (
+                    <Button variant="outline" onClick={handlePrev} className="transition-all duration-200 hover:scale-105">
+                      {t("app.previous")}
+                    </Button>
+                  )}
+                  {currentStep < STEPS.length ? (
+                    <Button
+                      onClick={(e) => {
+                        if (!validateStep(currentStep)) {
+                          if (currentStep === 2) {
+                            setShowEmploymentGuidance(true);
+                            setTimeout(() => {
+                              const guidanceElement = document.getElementById('employment-guidance-message');
+                              if (guidanceElement) guidanceElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                            }, 100);
                           }
-                        }, 100);
-                      }
-                      e.preventDefault();
-                      return;
-                    }
-                    handleNext();
-                  }}
-                  disabled={!validateStep(currentStep)}
-                  className="transition-all duration-200 hover:scale-105 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:scale-100"
-                >
-                  Continue
-                  <ArrowRight className="ml-2 h-4 w-4" />
-                </Button>
-              ) : (
-                <Button 
-                  onClick={handlePrintComplete}
-                  className="transition-all duration-200 hover:scale-105"
-                >
-                  <Printer className="mr-2 h-4 w-4" />
-                  Print Complete Application
-                </Button>
+                          e.preventDefault();
+                          return;
+                        }
+                        handleNext();
+                      }}
+                      disabled={!validateStep(currentStep)}
+                      className="transition-all duration-200 hover:scale-105 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:scale-100"
+                    >
+                      {t("app.next")}
+                      <ArrowRight className="ml-2 h-4 w-4" />
+                    </Button>
+                  ) : (
+                    <Button onClick={handleCompleteApplication} className="transition-all duration-200 hover:scale-105">
+                      <CheckCircle2 className="mr-2 h-4 w-4" />
+                      {t("wizard.completeApplication")}
+                    </Button>
+                  )}
+                </>
               )}
             </div>
           </div>
 
-          {/* Step Content */}
+          {/* Step Content or Consolidated Review */}
           <Card className="mb-6 transition-all duration-300">
             <CardHeader>
               <CardTitle className="text-lg">
-                {currentStep === 1 && "Family"}
-                {currentStep === 2 && "Employment Details"}
-                {currentStep === 3 && "Financials"}
-                {currentStep === 4 && "Property Information"}
-                {currentStep === 5 && "Scope of Work"}
-                {currentStep === 6 && "Review & Sign"}
+                {applicationPhase === 'review' && t("wizard.reviewTitle")}
+                {applicationPhase === 'submitted' && t("wizard.submittedTitle")}
+                {applicationPhase === 'filling' && currentStep === 1 && t("wizard.sectionFamily")}
+                {applicationPhase === 'filling' && currentStep === 2 && t("wizard.sectionEmployment")}
+                {applicationPhase === 'filling' && currentStep === 3 && t("wizard.sectionFinancials")}
+                {applicationPhase === 'filling' && currentStep === 4 && t("wizard.sectionProperty")}
+                {applicationPhase === 'filling' && currentStep === 5 && t("wizard.sectionScope")}
+                {applicationPhase === 'filling' && currentStep === 6 && t("wizard.sectionReview")}
               </CardTitle>
+              {applicationPhase === 'review' && (
+                <CardDescription>{t("wizard.reviewSubtitle")}</CardDescription>
+              )}
+              {applicationPhase === 'submitted' && (
+                <CardDescription>{t("wizard.submittedMessage")}</CardDescription>
+              )}
             </CardHeader>
             <CardContent>
+              {(applicationPhase === 'review' || applicationPhase === 'submitted') ? (
+                /* Consolidated Review View */
+                <div className="space-y-6">
+                  {/* Confirmation number (submitted only) */}
+                  {applicationPhase === 'submitted' && (
+                    <div className="rounded-lg bg-green-50 dark:bg-green-950/30 border border-green-200 dark:border-green-800 p-4">
+                      <p className="text-sm font-medium text-green-800 dark:text-green-200">{t("wizard.confirmationNumber")}</p>
+                      <p className="text-xl font-mono font-bold text-green-900 dark:text-green-100 mt-1">{getConfirmationNumber() || "—"}</p>
+                    </div>
+                  )}
+
+                  {/* Family */}
+                  <div className="space-y-2">
+                    <h3 className="text-base font-semibold">{t("wizard.sectionFamily")}</h3>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-sm">
+                      <p><span className="text-muted-foreground">Applicant:</span> {[formData.applicantFirstName, formData.applicantMiddleName, formData.applicantLastName].filter(Boolean).join(" ")}</p>
+                      <p><span className="text-muted-foreground">Co-Applicant:</span> {[formData.coApplicantFirstName, formData.coApplicantMiddleName, formData.coApplicantLastName].filter(Boolean).join(" ") || "—"}</p>
+                      <p className="md:col-span-2"><span className="text-muted-foreground">Address:</span> {[formData.streetAddress, formData.addressLine2, [formData.city, formData.state, formData.zipCode].filter(Boolean).join(", ")].filter(Boolean).join(", ") || "—"}</p>
+                      <p><span className="text-muted-foreground">Phone:</span> {formData.primaryPhone || "—"}</p>
+                      <p><span className="text-muted-foreground">Email:</span> {formData.email || "—"}</p>
+                      <p><span className="text-muted-foreground">Household Size:</span> {formData.householdSize || "—"}</p>
+                    </div>
+                    {formData.householdMembers?.length > 0 && (
+                      <div className="mt-2">
+                        <p className="text-muted-foreground text-xs mb-1">Household Roster</p>
+                        <div className="rounded border divide-y text-sm">
+                          {formData.householdMembers.map((m, i) => (
+                            <div key={m.id} className="p-2 flex flex-wrap gap-x-4 gap-y-1">
+                              <span className="font-medium">{m.name || `Member ${i + 1}`}</span>
+                              <span>{m.relationship && `(${m.relationship})`}</span>
+                              <span>{m.birthDate && `DOB: ${m.birthDate}`}</span>
+                              <span>{m.age && `Age: ${m.age}`}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Employment */}
+                  <div className="space-y-2">
+                    <h3 className="text-base font-semibold">{t("wizard.sectionEmployment")}</h3>
+                    {Object.entries(formData.employments || {}).map(([memberId, emp]) => {
+                      const curr = emp?.current;
+                      const prevList = emp?.previous || [];
+                      if (!curr && prevList.length === 0) return null;
+                      const member = formData.householdMembers.find(m => m.id === memberId);
+                      return (
+                        <div key={memberId} className="rounded border p-3 text-sm space-y-1">
+                          <p className="font-medium">{member?.name || "Household member"}</p>
+                          {curr && <p>Current: {curr.employerName} — {curr.position} — {curr.annualIncome && `$${curr.annualIncome}/yr`}</p>}
+                          {prevList.map((p, i) => <p key={i}>Previous: {p.employerName} — {p.position}</p>)}
+                        </div>
+                      );
+                    })}
+                    {(!formData.employments || Object.keys(formData.employments).length === 0) && <p className="text-muted-foreground text-sm">—</p>}
+                  </div>
+
+                  {/* Financials */}
+                  <div className="space-y-2">
+                    <h3 className="text-base font-semibold">{t("wizard.sectionFinancials")}</h3>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-sm">
+                      {(formData.householdIncome || []).map(inc => <p key={inc.id}>{inc.name}: {inc.typeOfIncome} — ${inc.grossAnnualAmount}/yr</p>)}
+                      {(formData.assets || []).map(a => <p key={a.id}>{a.typeOfAsset}: ${a.assetValue}</p>)}
+                      {(formData.liabilities || []).map(l => <p key={l.id}>{l.typeCreditLoan} — {l.creditorsName}: ${l.balanceOwed}</p>)}
+                    </div>
+                    {(!formData.householdIncome?.length && !formData.assets?.length && !formData.liabilities?.length) && <p className="text-muted-foreground text-sm">—</p>}
+                  </div>
+
+                  {/* Property */}
+                  <div className="space-y-2">
+                    <h3 className="text-base font-semibold">{t("wizard.sectionProperty")}</h3>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-sm">
+                      <p><span className="text-muted-foreground">Own free & clear:</span> {formData.ownFreeClear || "—"}</p>
+                      <p><span className="text-muted-foreground">Lender:</span> {formData.lender || "—"}</p>
+                      <p><span className="text-muted-foreground">HOA:</span> {formData.hoaName || "—"} {formData.hoaMonthlyFee && `($${formData.hoaMonthlyFee}/mo)`}</p>
+                      <p><span className="text-muted-foreground">Special Assessment:</span> {formData.specialAssessmentFee || "—"}</p>
+                    </div>
+                  </div>
+
+                  {/* Scope */}
+                  <div className="space-y-2">
+                    <h3 className="text-base font-semibold">{t("wizard.sectionScope")}</h3>
+                    <p className="text-sm whitespace-pre-wrap">{formData.scopeOfWork || "—"}</p>
+                  </div>
+
+                  {/* Documents */}
+                  <div className="space-y-4">
+                    <h3 className="text-base font-semibold">{t("docs.requiredTitle")}</h3>
+                    <div className="space-y-3">
+                      {DOC_TYPE_CONFIG.map(({ id, label }) => {
+                        const items = formData.requiredDocuments?.[id] || [];
+                        return (
+                          <div key={id} className="rounded border p-3">
+                            <p className="text-sm font-medium mb-2">{label}</p>
+                            <div className="space-y-2">
+                              {items.map((item, idx) => (
+                                <div key={idx} className="flex flex-wrap items-center gap-2 rounded bg-muted/30 p-2 text-sm">
+                                  <FileText className="h-4 w-4 shrink-0" />
+                                  <span className="truncate flex-1">{item.fileName || "—"}</span>
+                                  {item.dataBase64 ? (
+                                    <Button type="button" variant="ghost" size="sm" onClick={() => viewDocument(item.dataBase64, item.mimeType, item.fileName)}>{t("docs.view")}</Button>
+                                  ) : null}
+                                  {applicationPhase === 'review' && (
+                                    <>
+                                      <label className="cursor-pointer text-primary hover:underline text-sm">{t("docs.replace")}
+                                        <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, item.note, idx); e.target.value = ""; }} />
+                                      </label>
+                                      <Button type="button" variant="ghost" size="sm" className="text-destructive" onClick={() => removeRequiredDocument(id, idx)}>{t("docs.remove")}</Button>
+                                    </>
+                                  )}
+                                  {item.note && <p className="text-xs text-muted-foreground w-full mt-1">{item.note}</p>}
+                                </div>
+                              ))}
+                              {items.length === 0 && <p className="text-muted-foreground text-sm">—</p>}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div>
+                      <h4 className="text-sm font-medium mb-2">{t("docs.otherTitle")}</h4>
+                      {(formData.otherDocuments || []).map((od, odIdx) => (
+                        <div key={od.id} className="flex flex-wrap items-center gap-2 rounded bg-muted/30 p-2 text-sm mb-2">
+                          <FileText className="h-4 w-4 shrink-0" />
+                          <span>{od.tag || "Other"}</span>
+                          <span className="truncate flex-1">{od.fileName || "—"}</span>
+                          {od.dataBase64 ? (
+                            <Button type="button" variant="ghost" size="sm" onClick={() => viewDocument(od.dataBase64, od.mimeType, od.fileName)}>{t("docs.view")}</Button>
+                          ) : null}
+                          {applicationPhase === 'review' && (
+                            <label className="cursor-pointer text-primary hover:underline text-sm">{t("docs.replace")}
+                              <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => {
+                                const f = e.target.files?.[0];
+                                if (f) updateOtherDocument(odIdx, { file: f });
+                                e.target.value = "";
+                              }} />
+                            </label>
+                          )}
+                        </div>
+                      ))}
+                      {(!formData.otherDocuments?.length) && <p className="text-muted-foreground text-sm">—</p>}
+                    </div>
+                  </div>
+
+                  {/* Submit button (review only) */}
+                  {applicationPhase === 'review' && (
+                    <div className="pt-6 border-t">
+                      <Button onClick={handleSubmitApplication} size="lg" className="w-full sm:w-auto">
+                        <CheckCircle2 className="mr-2 h-4 w-4" />
+                        {t("wizard.submitApplication")}
+                      </Button>
+                    </div>
+                  )}
+
+                  {/* Unlock code (submitted only) */}
+                  {applicationPhase === 'submitted' && (
+                    <div className="pt-6 border-t space-y-3">
+                      <p className="text-sm text-muted-foreground">{t("wizard.unlockCodeHint")}</p>
+                      <div className="flex flex-wrap gap-2 items-center">
+                        <Input
+                          placeholder={t("wizard.unlockCode")}
+                          value={unlockCodeInput}
+                          onChange={(e) => { setUnlockCodeInput(e.target.value); setUnlockError(""); }}
+                          className="max-w-[200px]"
+                        />
+                        <Button variant="outline" onClick={handleUnlock}>
+                          <Unlock className="mr-2 h-4 w-4" />
+                          {t("wizard.unlockButton")}
+                        </Button>
+                      </div>
+                      {unlockError && <p className="text-sm text-destructive">{unlockError}</p>}
+                    </div>
+                  )}
+                </div>
+              ) : (
+              /* Step content (filling phase) */
+              <>
               {/* Step 1: Applicant Information */}
               {currentStep === 1 && (
                 <div className="space-y-4">
                   <p className="text-xs text-muted-foreground">
-                      <span className="font-semibold">Note:</span> The homeowner is considered the applicant
-                    </p>
+                    {t("wizard.noteApplicant")}
+                  </p>
 
                   {/* Applicant Information */}
                   <div className="space-y-4">
@@ -1948,6 +2370,44 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
                       </div>
                     </div>
 
+                  {/* Identity documents (Step 1) */}
+                  <div className="pt-6 border-t">
+                    <h3 className="text-lg font-semibold mb-2">{t("docs.sectionIdentity")}</h3>
+                    <p className="text-sm text-muted-foreground mb-4">{t("docs.requiredHint")} {t("docs.maxPerFile")}</p>
+                    <div className="space-y-4">
+                      {getDocTypesByStep(1).filter((d) => d.sectionLabel === "docs.sectionIdentity").map(({ id, label }) => {
+                        const items = formData.requiredDocuments?.[id] || [];
+                        return (
+                          <Card key={id} className="overflow-hidden">
+                            <CardContent className="p-4">
+                              <p className="text-sm font-medium mb-2">{label}</p>
+                              <div className="space-y-2">
+                                {items.map((item, idx) => (
+                                  <div key={idx} className="flex flex-wrap items-center gap-2 rounded border p-2 bg-muted/30">
+                                    <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />
+                                    <span className="text-sm truncate flex-1 min-w-0">{item.fileName}</span>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1" onClick={() => viewDocument(item.dataBase64, item.mimeType, item.fileName)}>{t("docs.view")}</Button>
+                                    <label className="cursor-pointer">
+                                      <span className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-sm hover:bg-muted">{t("docs.replace")}</span>
+                                      <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, item.note, idx); e.target.value = ""; }} />
+                                    </label>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1 text-destructive" onClick={() => removeRequiredDocument(id, idx)}>{t("docs.remove")}</Button>
+                                    <Textarea placeholder={t("docs.addNote")} value={item.note} onChange={(e) => updateRequiredDocumentNote(id, idx, e.target.value)} className="mt-2 min-h-[48px] w-full text-sm" rows={1} />
+                                  </div>
+                                ))}
+                                <label className="flex cursor-pointer items-center gap-2 text-sm text-primary hover:underline">
+                                  <Upload className="h-4 w-4" />
+                                  <span>{items.length ? t("docs.addAnother") : t("docs.chooseFile")}</span>
+                                  <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, ""); e.target.value = ""; }} />
+                                </label>
+                              </div>
+                            </CardContent>
+                          </Card>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   {/* Household Size and Roster */}
                   <div className="pt-6 border-t space-y-4">
                     <div className="relative">
@@ -1955,9 +2415,9 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
                       {formData.householdSize && parseInt(formData.householdSize) > 0 && (
                         <p className="text-xs text-green-600 dark:text-green-400 mb-1">
                           {eligibilityData && parseInt(formData.householdSize) === eligibilityData.householdSize ? (
-                            <>✓ We know you have {parseInt(formData.householdSize)} {parseInt(formData.householdSize) === 1 ? 'person' : 'people'} in your household</>
+                            <>✓ {t("wizard.householdKnown")} {parseInt(formData.householdSize)} {parseInt(formData.householdSize) === 1 ? t("wizard.person") : t("wizard.people")} {t("wizard.inYourHousehold")}</>
                           ) : (
-                            <>✓ You've indicated your household has {parseInt(formData.householdSize)} {parseInt(formData.householdSize) === 1 ? 'person' : 'people'}</>
+                            <>✓ {t("wizard.householdIndicated")} {parseInt(formData.householdSize)} {parseInt(formData.householdSize) === 1 ? t("wizard.person") : t("wizard.people")}</>
                           )}
                         </p>
                       )}
@@ -2530,6 +2990,44 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
                           Add Household Member
                         </Button>
                       )}
+                    </div>
+                  </div>
+
+                  {/* Household member documents (Step 1) */}
+                  <div className="pt-6 border-t">
+                    <h3 className="text-lg font-semibold mb-2">{t("docs.sectionHousehold")}</h3>
+                    <p className="text-sm text-muted-foreground mb-4">{t("docs.requiredHint")} {t("docs.maxPerFile")}</p>
+                    <div className="space-y-4">
+                      {getDocTypesByStep(1).filter((d) => d.sectionLabel === "docs.sectionHousehold").map(({ id, label }) => {
+                        const items = formData.requiredDocuments?.[id] || [];
+                        return (
+                          <Card key={id} className="overflow-hidden">
+                            <CardContent className="p-4">
+                              <p className="text-sm font-medium mb-2">{label}</p>
+                              <div className="space-y-2">
+                                {items.map((item, idx) => (
+                                  <div key={idx} className="flex flex-wrap items-center gap-2 rounded border p-2 bg-muted/30">
+                                    <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />
+                                    <span className="text-sm truncate flex-1 min-w-0">{item.fileName}</span>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1" onClick={() => viewDocument(item.dataBase64, item.mimeType, item.fileName)}>{t("docs.view")}</Button>
+                                    <label className="cursor-pointer">
+                                      <span className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-sm hover:bg-muted">{t("docs.replace")}</span>
+                                      <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, item.note, idx); e.target.value = ""; }} />
+                                    </label>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1 text-destructive" onClick={() => removeRequiredDocument(id, idx)}>{t("docs.remove")}</Button>
+                                    <Textarea placeholder={t("docs.addNote")} value={item.note} onChange={(e) => updateRequiredDocumentNote(id, idx, e.target.value)} className="mt-2 min-h-[48px] w-full text-sm" rows={1} />
+                                  </div>
+                                ))}
+                                <label className="flex cursor-pointer items-center gap-2 text-sm text-primary hover:underline">
+                                  <Upload className="h-4 w-4" />
+                                  <span>{items.length ? t("docs.addAnother") : t("docs.chooseFile")}</span>
+                                  <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, ""); e.target.value = ""; }} />
+                                </label>
+                              </div>
+                            </CardContent>
+                          </Card>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -3543,6 +4041,44 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
                     </Button>
                   </div>
 
+                  {/* Income documentation (Step 3) */}
+                  <div>
+                    <h3 className="text-lg font-semibold mb-2">{t("docs.sectionIncome")}</h3>
+                    <p className="text-sm text-muted-foreground mb-4">{t("docs.requiredHint")} {t("docs.maxPerFile")}</p>
+                    <div className="space-y-4">
+                      {getDocTypesByStep(3).filter((d) => d.sectionLabel === "docs.sectionIncome").map(({ id, label }) => {
+                        const items = formData.requiredDocuments?.[id] || [];
+                        return (
+                          <Card key={id} className="overflow-hidden">
+                            <CardContent className="p-4">
+                              <p className="text-sm font-medium mb-2">{label}</p>
+                              <div className="space-y-2">
+                                {items.map((item, idx) => (
+                                  <div key={idx} className="flex flex-wrap items-center gap-2 rounded border p-2 bg-muted/30">
+                                    <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />
+                                    <span className="text-sm truncate flex-1 min-w-0">{item.fileName}</span>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1" onClick={() => viewDocument(item.dataBase64, item.mimeType, item.fileName)}>{t("docs.view")}</Button>
+                                    <label className="cursor-pointer">
+                                      <span className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-sm hover:bg-muted">{t("docs.replace")}</span>
+                                      <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, item.note, idx); e.target.value = ""; }} />
+                                    </label>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1 text-destructive" onClick={() => removeRequiredDocument(id, idx)}>{t("docs.remove")}</Button>
+                                    <Textarea placeholder={t("docs.addNote")} value={item.note} onChange={(e) => updateRequiredDocumentNote(id, idx, e.target.value)} className="mt-2 min-h-[48px] w-full text-sm" rows={1} />
+                                  </div>
+                                ))}
+                                <label className="flex cursor-pointer items-center gap-2 text-sm text-primary hover:underline">
+                                  <Upload className="h-4 w-4" />
+                                  <span>{items.length ? t("docs.addAnother") : t("docs.chooseFile")}</span>
+                                  <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, ""); e.target.value = ""; }} />
+                                </label>
+                              </div>
+                            </CardContent>
+                          </Card>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   {/* Assets and Asset Income Section */}
                   <div>
                     <h3 className="text-lg font-semibold mb-2">Assets and Asset Income</h3>
@@ -3714,6 +4250,82 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
                       <Plus className="mr-2 h-4 w-4" />
                       Add Asset Entry
                     </Button>
+                  </div>
+
+                  {/* Bank statements (Step 3) */}
+                  <div>
+                    <h3 className="text-lg font-semibold mb-2">{t("docs.sectionBank")}</h3>
+                    <p className="text-sm text-muted-foreground mb-4">{t("docs.requiredHint")} {t("docs.maxPerFile")}</p>
+                    <div className="space-y-4">
+                      {getDocTypesByStep(3).filter((d) => d.sectionLabel === "docs.sectionBank").map(({ id, label }) => {
+                        const items = formData.requiredDocuments?.[id] || [];
+                        return (
+                          <Card key={id} className="overflow-hidden">
+                            <CardContent className="p-4">
+                              <p className="text-sm font-medium mb-2">{label}</p>
+                              <div className="space-y-2">
+                                {items.map((item, idx) => (
+                                  <div key={idx} className="flex flex-wrap items-center gap-2 rounded border p-2 bg-muted/30">
+                                    <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />
+                                    <span className="text-sm truncate flex-1 min-w-0">{item.fileName}</span>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1" onClick={() => viewDocument(item.dataBase64, item.mimeType, item.fileName)}>{t("docs.view")}</Button>
+                                    <label className="cursor-pointer">
+                                      <span className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-sm hover:bg-muted">{t("docs.replace")}</span>
+                                      <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, item.note, idx); e.target.value = ""; }} />
+                                    </label>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1 text-destructive" onClick={() => removeRequiredDocument(id, idx)}>{t("docs.remove")}</Button>
+                                    <Textarea placeholder={t("docs.addNote")} value={item.note} onChange={(e) => updateRequiredDocumentNote(id, idx, e.target.value)} className="mt-2 min-h-[48px] w-full text-sm" rows={1} />
+                                  </div>
+                                ))}
+                                <label className="flex cursor-pointer items-center gap-2 text-sm text-primary hover:underline">
+                                  <Upload className="h-4 w-4" />
+                                  <span>{items.length ? t("docs.addAnother") : t("docs.chooseFile")}</span>
+                                  <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, ""); e.target.value = ""; }} />
+                                </label>
+                              </div>
+                            </CardContent>
+                          </Card>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Tax returns (Step 3) */}
+                  <div>
+                    <h3 className="text-lg font-semibold mb-2">{t("docs.sectionTax")}</h3>
+                    <p className="text-sm text-muted-foreground mb-4">{t("docs.requiredHint")} {t("docs.maxPerFile")}</p>
+                    <div className="space-y-4">
+                      {getDocTypesByStep(3).filter((d) => d.sectionLabel === "docs.sectionTax").map(({ id, label }) => {
+                        const items = formData.requiredDocuments?.[id] || [];
+                        return (
+                          <Card key={id} className="overflow-hidden">
+                            <CardContent className="p-4">
+                              <p className="text-sm font-medium mb-2">{label}</p>
+                              <div className="space-y-2">
+                                {items.map((item, idx) => (
+                                  <div key={idx} className="flex flex-wrap items-center gap-2 rounded border p-2 bg-muted/30">
+                                    <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />
+                                    <span className="text-sm truncate flex-1 min-w-0">{item.fileName}</span>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1" onClick={() => viewDocument(item.dataBase64, item.mimeType, item.fileName)}>{t("docs.view")}</Button>
+                                    <label className="cursor-pointer">
+                                      <span className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-sm hover:bg-muted">{t("docs.replace")}</span>
+                                      <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, item.note, idx); e.target.value = ""; }} />
+                                    </label>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1 text-destructive" onClick={() => removeRequiredDocument(id, idx)}>{t("docs.remove")}</Button>
+                                    <Textarea placeholder={t("docs.addNote")} value={item.note} onChange={(e) => updateRequiredDocumentNote(id, idx, e.target.value)} className="mt-2 min-h-[48px] w-full text-sm" rows={1} />
+                                  </div>
+                                ))}
+                                <label className="flex cursor-pointer items-center gap-2 text-sm text-primary hover:underline">
+                                  <Upload className="h-4 w-4" />
+                                  <span>{items.length ? t("docs.addAnother") : t("docs.chooseFile")}</span>
+                                  <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, ""); e.target.value = ""; }} />
+                                </label>
+                              </div>
+                            </CardContent>
+                          </Card>
+                        );
+                      })}
+                    </div>
                   </div>
 
                   {/* Liabilities Section */}
@@ -3936,18 +4548,120 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
                     </div>
                   </div>
 
+                  {/* Ownership and mortgage documents (Step 4) */}
+                  <div>
+                    <h3 className="text-lg font-semibold mb-2">{t("docs.sectionOwnership")}</h3>
+                    <p className="text-sm text-muted-foreground mb-4">{t("docs.requiredHint")} {t("docs.maxPerFile")}</p>
+                    <div className="space-y-4">
+                      {getDocTypesByStep(4).filter((d) => d.sectionLabel === "docs.sectionOwnership").map(({ id, label }) => {
+                        const items = formData.requiredDocuments?.[id] || [];
+                        return (
+                          <Card key={id} className="overflow-hidden">
+                            <CardContent className="p-4">
+                              <p className="text-sm font-medium mb-2">{label}</p>
+                              <div className="space-y-2">
+                                {items.map((item, idx) => (
+                                  <div key={idx} className="flex flex-wrap items-center gap-2 rounded border p-2 bg-muted/30">
+                                    <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />
+                                    <span className="text-sm truncate flex-1 min-w-0">{item.fileName}</span>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1" onClick={() => viewDocument(item.dataBase64, item.mimeType, item.fileName)}>{t("docs.view")}</Button>
+                                    <label className="cursor-pointer">
+                                      <span className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-sm hover:bg-muted">{t("docs.replace")}</span>
+                                      <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, item.note, idx); e.target.value = ""; }} />
+                                    </label>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1 text-destructive" onClick={() => removeRequiredDocument(id, idx)}>{t("docs.remove")}</Button>
+                                    <Textarea placeholder={t("docs.addNote")} value={item.note} onChange={(e) => updateRequiredDocumentNote(id, idx, e.target.value)} className="mt-2 min-h-[48px] w-full text-sm" rows={1} />
+                                  </div>
+                                ))}
+                                <label className="flex cursor-pointer items-center gap-2 text-sm text-primary hover:underline">
+                                  <Upload className="h-4 w-4" />
+                                  <span>{items.length ? t("docs.addAnother") : t("docs.chooseFile")}</span>
+                                  <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, ""); e.target.value = ""; }} />
+                                </label>
+                              </div>
+                            </CardContent>
+                          </Card>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   {/* HOA Information */}
                   <div>
                     <h3 className="text-lg font-semibold mb-4">HOA / Maintenance Association</h3>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                       <div>
                         <Label htmlFor="hoaName">Name of HOA / Maintenance Association *</Label>
-                        <Input
-                          id="hoaName"
-                          value={formData.hoaName}
-                          onChange={(e) => setFormData(prev => ({ ...prev, hoaName: e.target.value }))}
-                          placeholder="Enter HOA name"
-                        />
+                        <div className="flex gap-2">
+                          <Input
+                            id="hoaName"
+                            value={formData.hoaName}
+                            onChange={(e) => setFormData(prev => ({ ...prev, hoaName: e.target.value }))}
+                            placeholder="Enter HOA name"
+                            className="flex-1"
+                          />
+                          {isSunbizConfigured() && (
+                            <Popover open={hoaLookupOpen} onOpenChange={(open) => { setHoaLookupOpen(open); if (!open) setHoaLookupError(""); }}>
+                              <PopoverTrigger asChild>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="icon"
+                                  onClick={handleHoaLookup}
+                                  disabled={hoaLookupLoading || !formData.city?.trim()}
+                                  title={t("hoa.lookupDesc")}
+                                >
+                                  {hoaLookupLoading ? (
+                                    <Loader2 className="h-4 w-4 animate-spin" />
+                                  ) : (
+                                    <Search className="h-4 w-4" />
+                                  )}
+                                </Button>
+                              </PopoverTrigger>
+                              <PopoverContent className="w-[min(400px,90vw)] p-0" align="start">
+                                <div className="p-2 border-b">
+                                  <p className="text-sm font-medium">{t("hoa.lookup")}</p>
+                                  <p className="text-xs text-muted-foreground">{formData.city}{formData.zipCode ? `, ${formData.zipCode}` : ""}</p>
+                                </div>
+                                <div className="max-h-[280px] overflow-y-auto">
+                                  {hoaLookupLoading && (
+                                    <div className="flex items-center justify-center py-8 gap-2 text-sm text-muted-foreground">
+                                      <Loader2 className="h-4 w-4 animate-spin" />
+                                      {t("hoa.lookupLoading")}
+                                    </div>
+                                  )}
+                                  {!hoaLookupLoading && hoaLookupError && (
+                                    <p className="p-4 text-sm text-destructive">{hoaLookupError}</p>
+                                  )}
+                                  {!hoaLookupLoading && !hoaLookupError && hoaLookupResults.length === 0 && (
+                                    <p className="p-4 text-sm text-muted-foreground">{t("hoa.lookupNoResults")}</p>
+                                  )}
+                                  {!hoaLookupLoading && hoaLookupResults.length > 0 && (
+                                    <div className="py-1">
+                                      {hoaLookupResults.map((f) => (
+                                        <button
+                                          key={f.corporation_number}
+                                          type="button"
+                                          className="w-full px-4 py-2.5 text-left text-sm hover:bg-muted focus:bg-muted focus:outline-none"
+                                          onClick={() => {
+                                            setFormData(prev => ({ ...prev, hoaName: f.corporation_name }));
+                                            setHoaLookupOpen(false);
+                                          }}
+                                        >
+                                          <span className="font-medium">{f.corporation_name}</span>
+                                          {f.city && <span className="block text-xs text-muted-foreground">{f.city}{f.zip ? ` ${f.zip}` : ""}</span>}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              </PopoverContent>
+                            </Popover>
+                          )}
+                        </div>
+                        {isSunbizConfigured() && (
+                          <p className="text-xs text-muted-foreground mt-1">{t("hoa.lookupDesc")}</p>
+                        )}
                       </div>
                       <div>
                         <Label htmlFor="hoaMonthlyFee">Monthly Payment Amount *</Label>
@@ -3997,6 +4711,44 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
                           />
                         </div>
                       </div>
+                    </div>
+                  </div>
+
+                  {/* HOA documents (Step 4) */}
+                  <div>
+                    <h3 className="text-lg font-semibold mb-2">{t("docs.sectionHOA")}</h3>
+                    <p className="text-sm text-muted-foreground mb-4">{t("docs.requiredHint")} {t("docs.maxPerFile")}</p>
+                    <div className="space-y-4">
+                      {getDocTypesByStep(4).filter((d) => d.sectionLabel === "docs.sectionHOA").map(({ id, label }) => {
+                        const items = formData.requiredDocuments?.[id] || [];
+                        return (
+                          <Card key={id} className="overflow-hidden">
+                            <CardContent className="p-4">
+                              <p className="text-sm font-medium mb-2">{label}</p>
+                              <div className="space-y-2">
+                                {items.map((item, idx) => (
+                                  <div key={idx} className="flex flex-wrap items-center gap-2 rounded border p-2 bg-muted/30">
+                                    <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />
+                                    <span className="text-sm truncate flex-1 min-w-0">{item.fileName}</span>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1" onClick={() => viewDocument(item.dataBase64, item.mimeType, item.fileName)}>{t("docs.view")}</Button>
+                                    <label className="cursor-pointer">
+                                      <span className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-sm hover:bg-muted">{t("docs.replace")}</span>
+                                      <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, item.note, idx); e.target.value = ""; }} />
+                                    </label>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1 text-destructive" onClick={() => removeRequiredDocument(id, idx)}>{t("docs.remove")}</Button>
+                                    <Textarea placeholder={t("docs.addNote")} value={item.note} onChange={(e) => updateRequiredDocumentNote(id, idx, e.target.value)} className="mt-2 min-h-[48px] w-full text-sm" rows={1} />
+                                  </div>
+                                ))}
+                                <label className="flex cursor-pointer items-center gap-2 text-sm text-primary hover:underline">
+                                  <Upload className="h-4 w-4" />
+                                  <span>{items.length ? t("docs.addAnother") : t("docs.chooseFile")}</span>
+                                  <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, ""); e.target.value = ""; }} />
+                                </label>
+                              </div>
+                            </CardContent>
+                          </Card>
+                        );
+                      })}
                     </div>
                   </div>
 
@@ -4184,25 +4936,190 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
                       )}
                     </div>
                   </div>
+
+                  {/* Utility bills (Step 4) */}
+                  <div>
+                    <h3 className="text-lg font-semibold mb-2">{t("docs.sectionUtility")}</h3>
+                    <p className="text-sm text-muted-foreground mb-4">{t("docs.requiredHint")} {t("docs.maxPerFile")}</p>
+                    <div className="space-y-4">
+                      {getDocTypesByStep(4).filter((d) => d.sectionLabel === "docs.sectionUtility").map(({ id, label }) => {
+                        const items = formData.requiredDocuments?.[id] || [];
+                        return (
+                          <Card key={id} className="overflow-hidden">
+                            <CardContent className="p-4">
+                              <p className="text-sm font-medium mb-2">{label}</p>
+                              <div className="space-y-2">
+                                {items.map((item, idx) => (
+                                  <div key={idx} className="flex flex-wrap items-center gap-2 rounded border p-2 bg-muted/30">
+                                    <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />
+                                    <span className="text-sm truncate flex-1 min-w-0">{item.fileName}</span>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1" onClick={() => viewDocument(item.dataBase64, item.mimeType, item.fileName)}>{t("docs.view")}</Button>
+                                    <label className="cursor-pointer">
+                                      <span className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-sm hover:bg-muted">{t("docs.replace")}</span>
+                                      <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, item.note, idx); e.target.value = ""; }} />
+                                    </label>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1 text-destructive" onClick={() => removeRequiredDocument(id, idx)}>{t("docs.remove")}</Button>
+                                    <Textarea placeholder={t("docs.addNote")} value={item.note} onChange={(e) => updateRequiredDocumentNote(id, idx, e.target.value)} className="mt-2 min-h-[48px] w-full text-sm" rows={1} />
+                                  </div>
+                                ))}
+                                <label className="flex cursor-pointer items-center gap-2 text-sm text-primary hover:underline">
+                                  <Upload className="h-4 w-4" />
+                                  <span>{items.length ? t("docs.addAnother") : t("docs.chooseFile")}</span>
+                                  <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, ""); e.target.value = ""; }} />
+                                </label>
+                              </div>
+                            </CardContent>
+                          </Card>
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
               )}
 
-              {/* Step 5: Scope of Work */}
+              {/* Step 5: Scope of Work + Additional Required Documentation */}
               {currentStep === 5 && (
-                <div className="space-y-6">
+                <div className="space-y-8">
                   <div>
                     <Label htmlFor="scopeOfWork">Describe Improvements including the 40-year Certification and any other recertifications (if applicable) for Special Assessment Financing *</Label>
                     <Textarea
                       id="scopeOfWork"
-                      rows={8}
+                      rows={6}
                       value={formData.scopeOfWork || ""}
                       onChange={(e) => setFormData(prev => ({ ...prev, scopeOfWork: e.target.value }))}
                       placeholder="Describe the improvements and certifications including 40-year Certification and any other recertifications (if applicable) for Special Assessment Financing"
-                      className="min-h-[200px]"
+                      className="min-h-[160px] mt-1"
                     />
                     <p className="text-sm text-muted-foreground mt-2">
                       Please provide a detailed description of the improvements and certifications, including the 40-year Certification and any other recertifications if applicable.
                     </p>
+                  </div>
+
+                  <div className="border-t pt-6">
+                    <h4 className="text-base font-semibold mb-1">{t("docs.sectionAdditional")}</h4>
+                    <p className="text-sm text-muted-foreground mb-4">{t("docs.requiredHint")} {t("docs.maxPerFile")}</p>
+                    <div className="space-y-4">
+                      {getDocTypesByStep(5).map(({ id, label }) => {
+                        const items = formData.requiredDocuments?.[id] || [];
+                        return (
+                          <Card key={id} className="overflow-hidden">
+                            <CardContent className="p-4">
+                              <p className="text-sm font-medium mb-2">{label}</p>
+                              <div className="space-y-2">
+                                {items.map((item, idx) => (
+                                  <div key={idx} className="flex flex-wrap items-center gap-2 rounded border p-2 bg-muted/30">
+                                    <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />
+                                    <span className="text-sm truncate flex-1 min-w-0">{item.fileName}</span>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1" onClick={() => viewDocument(item.dataBase64, item.mimeType, item.fileName)}>{t("docs.view")}</Button>
+                                    <label className="cursor-pointer">
+                                      <span className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-sm hover:bg-muted">{t("docs.replace")}</span>
+                                      <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, item.note, idx); e.target.value = ""; }} />
+                                    </label>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1 text-destructive" onClick={() => removeRequiredDocument(id, idx)}>{t("docs.remove")}</Button>
+                                    <Textarea placeholder={t("docs.addNote")} value={item.note} onChange={(e) => updateRequiredDocumentNote(id, idx, e.target.value)} className="mt-2 min-h-[48px] w-full text-sm" rows={1} />
+                                  </div>
+                                ))}
+                                <label className="flex cursor-pointer items-center gap-2 text-sm text-primary hover:underline">
+                                  <Upload className="h-4 w-4" />
+                                  <span>{items.length ? t("docs.addAnother") : t("docs.chooseFile")}</span>
+                                  <input type="file" className="sr-only" accept=".pdf,.jpg,.jpeg,.png,.heic" onChange={(e) => { const f = e.target.files?.[0]; if (f) setRequiredDocument(id, f, ""); e.target.value = ""; }} />
+                                </label>
+                              </div>
+                            </CardContent>
+                          </Card>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="border-t pt-6">
+                    <h4 className="text-base font-semibold mb-1">{t("docs.otherTitle")}</h4>
+                    <p className="text-sm text-muted-foreground mb-4">{t("docs.otherHint")}</p>
+                    <div className="space-y-4">
+                      {(formData.otherDocuments || []).map((od, index) => (
+                        <Card key={od.id} className="overflow-hidden">
+                          <CardContent className="p-4">
+                            <div className="flex flex-col gap-3">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <Input
+                                  placeholder="Tag (e.g. Additional ID)"
+                                  aria-label="Document tag"
+                                  value={od.tag}
+                                  onChange={(e) => setOtherDocument(index, { tag: e.target.value })}
+                                  className="max-w-[220px]"
+                                />
+                                {od.fileName ? (
+                                  <>
+                                    <span className="text-sm text-muted-foreground">{od.fileName}</span>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1" onClick={() => viewDocument(od.dataBase64, od.mimeType, od.fileName)}>
+                                      <Eye className="h-4 w-4" />
+                                      {t("docs.view")}
+                                    </Button>
+                                    <label className="cursor-pointer">
+                                      <span className="inline-flex h-8 items-center gap-1 rounded-md px-3 text-sm font-medium hover:bg-muted hover:text-accent-foreground">
+                                        <Upload className="h-4 w-4" />
+                                        {t("docs.replace")}
+                                      </span>
+                                      <input
+                                        type="file"
+                                        className="sr-only"
+                                        accept=".pdf,.jpg,.jpeg,.png,.heic"
+                                        onChange={(e) => {
+                                          const f = e.target.files?.[0];
+                                          if (f) setOtherDocument(index, { file: f });
+                                          e.target.value = "";
+                                        }}
+                                      />
+                                    </label>
+                                    <Button type="button" variant="ghost" size="sm" className="h-8 gap-1" onClick={() => setOtherDocument(index, { file: null })}>
+                                      <X className="h-4 w-4" />
+                                      {t("docs.removeFile")}
+                                    </Button>
+                                  </>
+                                ) : (
+                                  <label className="flex cursor-pointer items-center gap-2 text-sm text-primary hover:underline">
+                                    <Upload className="h-4 w-4" />
+                                    <span>{t("docs.chooseFile")}</span>
+                                    <input
+                                      type="file"
+                                      className="sr-only"
+                                      accept=".pdf,.jpg,.jpeg,.png,.heic"
+                                      onChange={(e) => {
+                                        const f = e.target.files?.[0];
+                                        if (f) setOtherDocument(index, { file: f });
+                                        e.target.value = "";
+                                      }}
+                                    />
+                                  </label>
+                                )}
+                                <Button type="button" variant="ghost" size="sm" className="h-8 gap-1 text-destructive hover:text-destructive ml-auto" onClick={() => removeOtherDocument(od.id)}>
+                                  <Trash2 className="h-4 w-4" />
+                                  {t("docs.remove")}
+                                </Button>
+                              </div>
+                              <Textarea
+                                placeholder={t("docs.addNote")}
+                                value={od.note}
+                                onChange={(e) => setOtherDocument(index, { note: e.target.value })}
+                                className="min-h-[56px] resize-y"
+                                rows={2}
+                              />
+                            </div>
+                          </CardContent>
+                        </Card>
+                      ))}
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="mt-2 gap-2"
+                      onClick={addOtherDocument}
+                      disabled={(formData.otherDocuments?.length ?? 0) >= MAX_OTHER_DOCUMENTS}
+                    >
+                      <Plus className="h-4 w-4" />
+                      {t("docs.addOther")} {(formData.otherDocuments?.length ?? 0) > 0 && `(${formData.otherDocuments.length}/${MAX_OTHER_DOCUMENTS})`}
+                    </Button>
                   </div>
                 </div>
               )}
@@ -4309,6 +5226,8 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
                   </Card>
                 </div>
               )}
+              </>
+              )}
             </CardContent>
           </Card>
 
@@ -4320,69 +5239,67 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
               className="transition-all duration-200 hover:scale-105"
             >
               <ArrowLeft className="mr-2 h-4 w-4" />
-              Back to Program Info
+              {t("wizard.backToProgram")}
             </Button>
             <div className="flex gap-3">
-              {currentStep === 1 && (
-                <Button 
-                  variant="outline" 
-                  onClick={() => handlePrintStep(1)}
-                  className="transition-all duration-200 hover:scale-105"
-                >
-                  <Printer className="mr-2 h-4 w-4" />
-                  Print Step 1 PDF
-                </Button>
+              {applicationPhase === 'review' && (
+                <>
+                  <Button variant="outline" onClick={handleBackToEdit} className="transition-all duration-200 hover:scale-105">
+                    <ArrowLeft className="mr-2 h-4 w-4" />
+                    {t("wizard.reviewBackToEdit")}
+                  </Button>
+                  <Button onClick={handleSubmitApplication} className="transition-all duration-200 hover:scale-105">
+                    <CheckCircle2 className="mr-2 h-4 w-4" />
+                    {t("wizard.submitApplication")}
+                  </Button>
+                </>
               )}
-              <Button 
-                variant="ghost" 
-                onClick={handleSaveDraft}
-                className="transition-all duration-200 hover:scale-105"
-              >
-                <Save className="mr-2 h-4 w-4" />
-                Save Draft
-              </Button>
-              {currentStep > 1 && (
-                <Button 
-                  variant="outline" 
-                  onClick={handlePrev}
-                  className="transition-all duration-200 hover:scale-105"
-                >
-                  {t("app.previous")}
-                </Button>
-              )}
-              {currentStep < STEPS.length ? (
-                <Button 
-                  onClick={(e) => {
-                    if (!validateStep(currentStep)) {
-                      // For Employment step, show inline guidance
-                      if (currentStep === 2) {
-                        setShowEmploymentGuidance(true);
-                        setTimeout(() => {
-                          const guidanceElement = document.getElementById('employment-guidance-message');
-                          if (guidanceElement) {
-                            guidanceElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              {applicationPhase === 'filling' && (
+                <>
+                  {currentStep === 1 && (
+                    <Button variant="outline" onClick={() => handlePrintStep(1)} className="transition-all duration-200 hover:scale-105">
+                      <Printer className="mr-2 h-4 w-4" />
+                      {t("wizard.printStep1")}
+                    </Button>
+                  )}
+                  <Button variant="ghost" onClick={handleSaveDraft} className="transition-all duration-200 hover:scale-105">
+                    <Save className="mr-2 h-4 w-4" />
+                    {t("app.saveDraft")}
+                  </Button>
+                  {currentStep > 1 && (
+                    <Button variant="outline" onClick={handlePrev} className="transition-all duration-200 hover:scale-105">
+                      {t("app.previous")}
+                    </Button>
+                  )}
+                  {currentStep < STEPS.length ? (
+                    <Button
+                      onClick={(e) => {
+                        if (!validateStep(currentStep)) {
+                          if (currentStep === 2) {
+                            setShowEmploymentGuidance(true);
+                            setTimeout(() => {
+                              const guidanceElement = document.getElementById('employment-guidance-message');
+                              if (guidanceElement) guidanceElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                            }, 100);
                           }
-                        }, 100);
-                      }
-                      e.preventDefault();
-                      return;
-                    }
-                    handleNext();
-                  }}
-                  disabled={!validateStep(currentStep)}
-                  className="transition-all duration-200 hover:scale-105 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:scale-100"
-                >
-                  Continue
-                  <ArrowRight className="ml-2 h-4 w-4" />
-                </Button>
-              ) : (
-                <Button 
-                  onClick={handlePrintComplete}
-                  className="transition-all duration-200 hover:scale-105"
-                >
-                  <Printer className="mr-2 h-4 w-4" />
-                  Print Complete Application
-                </Button>
+                          e.preventDefault();
+                          return;
+                        }
+                        handleNext();
+                      }}
+                      disabled={!validateStep(currentStep)}
+                      className="transition-all duration-200 hover:scale-105 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:scale-100"
+                    >
+                      {t("app.next")}
+                      <ArrowRight className="ml-2 h-4 w-4" />
+                    </Button>
+                  ) : (
+                    <Button onClick={handleCompleteApplication} className="transition-all duration-200 hover:scale-105">
+                      <CheckCircle2 className="mr-2 h-4 w-4" />
+                      {t("wizard.completeApplication")}
+                    </Button>
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -4449,8 +5366,19 @@ const ApplicationWizard = ({ onBack, eligibilityData }: ApplicationWizardProps) 
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </Layout>
+    </>
   );
+
+  if (standalone) {
+    return (
+      <div className="min-h-screen flex flex-col bg-gradient-to-b from-background to-muted/20">
+        <main className="flex-1 min-w-0 overflow-y-auto">
+          {content}
+        </main>
+      </div>
+    );
+  }
+  return <Layout showSidebar={false}>{content}</Layout>;
 };
 
 export default ApplicationWizard;
