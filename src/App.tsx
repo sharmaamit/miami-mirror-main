@@ -12,6 +12,7 @@ import Development from "./pages/Development";
 import News from "./pages/News";
 import About from "./pages/About";
 import CondoSpecialAssessment from "./pages/CondoSpecialAssessment";
+import CondoApply from "./pages/CondoApply";
 import AffordableHousingResources from "./pages/AffordableHousingResources";
 import NotFound from "./pages/NotFound";
 
@@ -37,6 +38,7 @@ const App = () => (
             <Route path="/development/*" element={<Development />} />
             <Route path="/news/*" element={<News />} />
             <Route path="/about/*" element={<About />} />
+            <Route path="/condo-program/apply" element={<CondoApply />} />
             <Route path="/condo-program" element={<CondoSpecialAssessment />} />
             <Route path="/affordable-housing-resources" element={<AffordableHousingResources />} />
             {/* Catch-all for other pages */}

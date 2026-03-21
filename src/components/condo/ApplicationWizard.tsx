@@ -25,6 +25,8 @@ import { formatPhoneNumber, isValidPhoneNumber, isValidEmail, isValidZipCode, va
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { getConfirmationNumber, generateConfirmationNumber, saveConfirmationNumber, isApplicationSubmitted, setApplicationSubmitted, clearApplicationSubmitted, validateUnlockCode } from "@/utils/confirmationNumber";
 import { searchHoaAssociations, isSunbizConfigured, type SunbizFiling } from "@/services/sunbizApi";
+import { lookupUsZip, type ZipPlace } from "@/services/zipLookup";
+import { searchUsAddressSuggestions, type AddressSuggestion } from "@/services/addressAutocomplete";
 
 // Application steps based on the official PDF form structure
 const STEPS = [
@@ -116,7 +118,16 @@ const ApplicationWizard = ({ onBack, eligibilityData, standalone = false }: Appl
   const [hoaLookupLoading, setHoaLookupLoading] = useState(false);
   const [hoaLookupResults, setHoaLookupResults] = useState<SunbizFiling[]>([]);
   const [hoaLookupError, setHoaLookupError] = useState("");
-  
+  const zipLookupAbortRef = useRef<AbortController | null>(null);
+  const [zipLookupLoading, setZipLookupLoading] = useState(false);
+  const [zipLookupPlaces, setZipLookupPlaces] = useState<ZipPlace[]>([]);
+  const streetSuggestDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const streetSuggestAbortRef = useRef<AbortController | null>(null);
+  const streetSuggestWrapRef = useRef<HTMLDivElement | null>(null);
+  const [addressSuggestions, setAddressSuggestions] = useState<AddressSuggestion[]>([]);
+  const [addressSuggestOpen, setAddressSuggestOpen] = useState(false);
+  const [addressSuggestLoading, setAddressSuggestLoading] = useState(false);
+
   // Household member interface
   interface HouseholdMember {
     id: string;
@@ -335,6 +346,26 @@ const ApplicationWizard = ({ onBack, eligibilityData, standalone = false }: Appl
     const saved = loadCompletedSteps();
     setCompletedSteps(saved);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      zipLookupAbortRef.current?.abort();
+      streetSuggestDebounceRef.current && clearTimeout(streetSuggestDebounceRef.current);
+      streetSuggestAbortRef.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onDocMouseDown = (e: MouseEvent) => {
+      const el = streetSuggestWrapRef.current;
+      if (!el || !addressSuggestOpen) return;
+      if (e.target instanceof Node && !el.contains(e.target)) {
+        setAddressSuggestOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    return () => document.removeEventListener("mousedown", onDocMouseDown);
+  }, [addressSuggestOpen]);
 
   // Auto-fill household roster first row when applicant info is available (debounced)
   useEffect(() => {
@@ -1376,6 +1407,28 @@ const ApplicationWizard = ({ onBack, eligibilityData, standalone = false }: Appl
     window.open(dataUrl, "_blank", "noopener,noreferrer");
   };
 
+  const applyAddressSuggestion = (s: AddressSuggestion) => {
+    setFormData((prev) => ({
+      ...prev,
+      streetAddress: s.streetAddress,
+      city: s.city,
+      state: s.state,
+      zipCode: s.zipCode,
+    }));
+    setAddressSuggestions([]);
+    setAddressSuggestOpen(false);
+    setAddressSuggestLoading(false);
+    setValidationErrors((prev) => {
+      const next = { ...prev };
+      delete next.zipCode;
+      delete next.city;
+      return next;
+    });
+    void lookupUsZip(s.zipCode).then((r) => {
+      if (r.ok) setZipLookupPlaces(r.places);
+    });
+  };
+
   const progress = (currentStep / STEPS.length) * 100;
 
   const content = (
@@ -1997,79 +2050,48 @@ const ApplicationWizard = ({ onBack, eligibilityData, standalone = false }: Appl
                   <div className="pt-4 border-t">
                       <Label className="text-sm font-medium mb-3 block">Address</Label>
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        <div className="md:col-span-2 relative">
+                        <div className="md:col-span-2 relative" ref={streetSuggestWrapRef}>
                           <Label htmlFor="streetAddress">Street Address *</Label>
+                          <p className="text-xs text-muted-foreground mt-1 mb-2">
+                            Start typing — we’ll suggest matching US addresses (from OpenStreetMap). Pick one to fill street, city, state, and ZIP.
+                          </p>
                           <TooltipProvider>
                             <Tooltip>
                               <TooltipTrigger asChild>
-                                <div className="w-full">
+                                <div className="w-full relative">
                                   <Input 
                                     id="streetAddress"
                                     name="streetAddress"
                                     autoComplete="street-address"
                                     value={formData.streetAddress}
-                                    onChange={(e) => setFormData(prev => ({ ...prev, streetAddress: e.target.value }))}
-                                    placeholder="Enter your street address"
-                                    className={cn(
-                                      "w-full transition-all duration-200",
-                                      missingFields.includes('streetAddress') && "border-orange-500 focus:border-orange-500 ring-1 ring-orange-500",
-                                      !missingFields.includes('streetAddress') && isFieldValid('streetAddress') && "border-green-500 focus:border-green-500"
-                                    )}
-                                  />
-                                </div>
-                              </TooltipTrigger>
-                              {missingFields.includes('streetAddress') && (
-                                <TooltipContent side="right" className="bg-orange-50 dark:bg-orange-950/30 border-orange-300 dark:border-orange-700">
-                                  <div className="flex items-center gap-2">
-                                    <AlertCircle className="h-4 w-4 text-orange-600 dark:text-orange-400" />
-                                    <span className="text-sm text-orange-900 dark:text-orange-100">Your address helps us verify your property</span>
-                                  </div>
-                                </TooltipContent>
-                              )}
-                            </Tooltip>
-                          </TooltipProvider>
-                        </div>
-                        <div className="md:col-span-2">
-                          <Label htmlFor="addressLine2">Apartment, Suite, or Unit (optional)</Label>
-                          <Input 
-                            id="addressLine2"
-                            name="addressLine2"
-                            autoComplete="address-line2"
-                            value={formData.addressLine2}
-                            onChange={(e) => setFormData(prev => ({ ...prev, addressLine2: e.target.value }))}
-                            placeholder="Enter apartment, suite, or unit number"
-                          />
-                        </div>
-                        <div className="relative">
-                          <Label htmlFor="city">City *</Label>
-                          <TooltipProvider>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <div className="w-full">
-                                  <Input 
-                                    id="city"
-                                    name="city"
-                                    autoComplete="address-level2"
-                                    value={formData.city}
                                     onChange={(e) => {
-                                      const cityValue = e.target.value;
-                                      setFormData(prev => ({ ...prev, city: cityValue }));
-                                      // Validate city against state when state is selected
-                                      if (formData.state && cityValue) {
-                                        const validation = validateCityState(cityValue, formData.state);
-                                        if (!validation.isValid) {
-                                          setValidationErrors(prev => ({ ...prev, city: validation.message }));
-                                        } else {
-                                          setValidationErrors(prev => {
-                                            const newErrors = { ...prev };
-                                            delete newErrors.city;
-                                            return newErrors;
-                                          });
-                                        }
+                                      const v = e.target.value;
+                                      setFormData((prev) => ({ ...prev, streetAddress: v }));
+                                      streetSuggestAbortRef.current?.abort();
+                                      if (streetSuggestDebounceRef.current) {
+                                        clearTimeout(streetSuggestDebounceRef.current);
+                                        streetSuggestDebounceRef.current = null;
                                       }
+                                      if (v.trim().length < 3) {
+                                        setAddressSuggestions([]);
+                                        setAddressSuggestOpen(false);
+                                        setAddressSuggestLoading(false);
+                                        return;
+                                      }
+                                      setAddressSuggestLoading(true);
+                                      streetSuggestDebounceRef.current = setTimeout(() => {
+                                        streetSuggestAbortRef.current?.abort();
+                                        streetSuggestAbortRef.current = new AbortController();
+                                        const sig = streetSuggestAbortRef.current.signal;
+                                        void searchUsAddressSuggestions(v, { signal: sig }).then((list) => {
+                                          if (sig.aborted) return;
+                                          setAddressSuggestLoading(false);
+                                          setAddressSuggestions(list);
+                                          setAddressSuggestOpen(list.length > 0);
+                                        });
+                                      }, 280);
                                     }}
                                     onBlur={async () => {
-                                      // Validate address when user leaves the field
                                       if (formData.streetAddress && formData.city && formData.state && formData.zipCode) {
                                         const result = await validateAddress(
                                           formData.streetAddress,
@@ -2084,21 +2106,159 @@ const ApplicationWizard = ({ onBack, eligibilityData, standalone = false }: Appl
                                         }
                                       }
                                     }}
-                                    placeholder="Enter your city"
+                                    placeholder="e.g. 701 NW 1st Court, Miami"
                                     className={cn(
-                                      "w-full transition-all duration-200",
-                                      (missingFields.includes('city') || validationErrors.city) && "border-orange-500 focus:border-orange-500 ring-1 ring-orange-500",
-                                      !missingFields.includes('city') && !validationErrors.city && isFieldValid('city') && "border-green-500 focus:border-green-500"
+                                      "w-full transition-all duration-200 pr-9",
+                                      missingFields.includes('streetAddress') && "border-orange-500 focus:border-orange-500 ring-1 ring-orange-500",
+                                      !missingFields.includes('streetAddress') && isFieldValid('streetAddress') && "border-green-500 focus:border-green-500"
                                     )}
                                   />
+                                  {addressSuggestLoading && (
+                                    <Loader2 className="absolute right-2 top-1/2 -translate-y-1/2 h-4 w-4 animate-spin text-muted-foreground pointer-events-none" aria-hidden />
+                                  )}
                                 </div>
                               </TooltipTrigger>
-                              {(missingFields.includes('city') || validationErrors.city) && (
+                              {missingFields.includes('streetAddress') && (
+                                <TooltipContent side="right" className="bg-orange-50 dark:bg-orange-950/30 border-orange-300 dark:border-orange-700">
+                                  <div className="flex items-center gap-2">
+                                    <AlertCircle className="h-4 w-4 text-orange-600 dark:text-orange-400" />
+                                    <span className="text-sm text-orange-900 dark:text-orange-100">Your address helps us verify your property</span>
+                                  </div>
+                                </TooltipContent>
+                              )}
+                            </Tooltip>
+                          </TooltipProvider>
+                          {addressSuggestOpen && addressSuggestions.length > 0 && (
+                            <ul
+                              className="absolute z-[60] mt-1 max-h-56 w-full overflow-auto rounded-md border bg-popover text-popover-foreground shadow-md"
+                              role="listbox"
+                              aria-label="Address suggestions"
+                            >
+                              {addressSuggestions.map((s) => (
+                                <li key={s.id}>
+                                  <button
+                                    type="button"
+                                    className="w-full text-left px-3 py-2.5 text-sm hover:bg-accent hover:text-accent-foreground border-b border-border/50 last:border-0"
+                                    onMouseDown={(ev) => ev.preventDefault()}
+                                    onClick={() => applyAddressSuggestion(s)}
+                                  >
+                                    <span className="block font-medium text-foreground">{s.streetAddress}</span>
+                                    <span className="block text-xs text-muted-foreground mt-0.5">
+                                      {s.city}, {s.state} {s.zipCode}
+                                    </span>
+                                  </button>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                        <div className="md:col-span-2">
+                          <Label htmlFor="addressLine2">Apartment, Suite, or Unit (optional)</Label>
+                          <Input 
+                            id="addressLine2"
+                            name="addressLine2"
+                            autoComplete="address-line2"
+                            value={formData.addressLine2}
+                            onChange={(e) => setFormData(prev => ({ ...prev, addressLine2: e.target.value }))}
+                            placeholder="Enter apartment, suite, or unit number"
+                          />
+                        </div>
+                        <div className="md:col-span-2 grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <div className="relative">
+                          <Label htmlFor="zipCode">ZIP Code *</Label>
+                          <TooltipProvider>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <div className="w-full relative">
+                                  <Input 
+                                    id="zipCode"
+                                    name="zipCode"
+                                    autoComplete="postal-code"
+                                    inputMode="numeric"
+                                    value={formData.zipCode}
+                                    onChange={(e) => {
+                                      const zipValue = e.target.value.replace(/\D/g, "").slice(0, 5);
+                                      zipLookupAbortRef.current?.abort();
+                                      setFormData((prev) => ({ ...prev, zipCode: zipValue }));
+                                      if (zipValue.length < 5) {
+                                        setZipLookupPlaces([]);
+                                        setZipLookupLoading(false);
+                                        setValidationErrors((prev) => {
+                                          const newErrors = { ...prev };
+                                          delete newErrors.zipCode;
+                                          return newErrors;
+                                        });
+                                        return;
+                                      }
+                                      if (zipValue.length === 5 && !isValidZipCode(zipValue)) {
+                                        setValidationErrors((prev) => ({ ...prev, zipCode: "Invalid zip code format" }));
+                                        setZipLookupPlaces([]);
+                                        setZipLookupLoading(false);
+                                        return;
+                                      }
+                                      if (zipValue.length === 5 && isValidZipCode(zipValue)) {
+                                        setValidationErrors((prev) => {
+                                          const newErrors = { ...prev };
+                                          delete newErrors.zipCode;
+                                          return newErrors;
+                                        });
+                                        zipLookupAbortRef.current = new AbortController();
+                                        const { signal } = zipLookupAbortRef.current;
+                                        setZipLookupLoading(true);
+                                        void lookupUsZip(zipValue, { signal }).then((result) => {
+                                          setZipLookupLoading(false);
+                                          if (signal.aborted) return;
+                                          if (!result.ok) {
+                                            if (result.error === "Cancelled") return;
+                                            setZipLookupPlaces([]);
+                                            setValidationErrors((prev) => ({ ...prev, zipCode: result.error }));
+                                            return;
+                                          }
+                                          setValidationErrors((prev) => {
+                                            const newErrors = { ...prev };
+                                            delete newErrors.zipCode;
+                                            return newErrors;
+                                          });
+                                          setZipLookupPlaces(result.places);
+                                          const first = result.places[0];
+                                          setFormData((prev) => ({
+                                            ...prev,
+                                            zipCode: zipValue,
+                                            state: first.stateAbbreviation,
+                                            city:
+                                              result.places.length === 1
+                                                ? first.city
+                                                : prev.city &&
+                                                    result.places.some(
+                                                      (p) =>
+                                                        p.city.trim().toLowerCase() ===
+                                                        prev.city.trim().toLowerCase()
+                                                    )
+                                                  ? prev.city
+                                                  : first.city,
+                                          }));
+                                        });
+                                      }
+                                    }}
+                                    placeholder="5-digit ZIP"
+                                    maxLength={5}
+                                    className={cn(
+                                      "w-full transition-all duration-200 pr-9",
+                                      (missingFields.includes('zipCode') || validationErrors.zipCode) && "border-orange-500 focus:border-orange-500 ring-1 ring-orange-500",
+                                      !missingFields.includes('zipCode') && !validationErrors.zipCode && isFieldValid('zipCode') && isValidZipCode(formData.zipCode) && "border-green-500 focus:border-green-500"
+                                    )}
+                                  />
+                                  {zipLookupLoading && (
+                                    <Loader2 className="absolute right-2 top-1/2 -translate-y-1/2 h-4 w-4 animate-spin text-muted-foreground pointer-events-none" aria-hidden />
+                                  )}
+                                </div>
+                              </TooltipTrigger>
+                              {(missingFields.includes('zipCode') || validationErrors.zipCode) && (
                                 <TooltipContent side="right" className="bg-orange-50 dark:bg-orange-950/30 border-orange-300 dark:border-orange-700">
                                   <div className="flex items-center gap-2">
                                     <AlertCircle className="h-4 w-4 text-orange-600 dark:text-orange-400" />
                                     <span className="text-sm text-orange-900 dark:text-orange-100">
-                                      {validationErrors.city || "Which city do you live in?"}
+                                      {validationErrors.zipCode || "We need your zip code"}
                                     </span>
                                   </div>
                                 </TooltipContent>
@@ -2116,7 +2276,6 @@ const ApplicationWizard = ({ onBack, eligibilityData, standalone = false }: Appl
                                     value={formData.state}
                                     onValueChange={(value) => {
                                       setFormData(prev => ({ ...prev, state: value }));
-                                      // Re-validate city when state changes
                                       if (formData.city) {
                                         const validation = validateCityState(formData.city, value);
                                         if (!validation.isValid) {
@@ -2205,52 +2364,113 @@ const ApplicationWizard = ({ onBack, eligibilityData, standalone = false }: Appl
                           </TooltipProvider>
                         </div>
                         <div className="relative">
-                          <Label htmlFor="zipCode">Zip Code *</Label>
+                          <Label htmlFor="city">City *</Label>
                           <TooltipProvider>
                             <Tooltip>
                               <TooltipTrigger asChild>
                                 <div className="w-full">
-                                  <Input 
-                                    id="zipCode"
-                                    name="zipCode"
-                                    autoComplete="postal-code"
-                                    value={formData.zipCode}
-                                    onChange={(e) => {
-                                      const zipValue = e.target.value.replace(/\D/g, "").slice(0, 5);
-                                      setFormData(prev => ({ ...prev, zipCode: zipValue }));
-                                      // Validate zip code format
-                                      if (zipValue.length === 5 && !isValidZipCode(zipValue)) {
-                                        setValidationErrors(prev => ({ ...prev, zipCode: "Invalid zip code format" }));
-                                      } else {
+                                  {zipLookupPlaces.length > 1 ? (
+                                    <Select
+                                      value={formData.city}
+                                      onValueChange={(cityValue) => {
+                                        setFormData(prev => ({ ...prev, city: cityValue }));
                                         setValidationErrors(prev => {
                                           const newErrors = { ...prev };
-                                          delete newErrors.zipCode;
+                                          delete newErrors.city;
                                           return newErrors;
                                         });
-                                      }
-                                    }}
-                                    placeholder="Enter your zip code"
-                                    maxLength={5}
-                                    className={cn(
-                                      "w-full transition-all duration-200",
-                                      (missingFields.includes('zipCode') || validationErrors.zipCode) && "border-orange-500 focus:border-orange-500 ring-1 ring-orange-500",
-                                      !missingFields.includes('zipCode') && !validationErrors.zipCode && isFieldValid('zipCode') && isValidZipCode(formData.zipCode) && "border-green-500 focus:border-green-500"
-                                    )}
-                                  />
+                                      }}
+                                    >
+                                      <SelectTrigger
+                                        id="city"
+                                        className={cn(
+                                          "w-full transition-all duration-200",
+                                          (missingFields.includes('city') || validationErrors.city) && "border-orange-500 focus:border-orange-500 ring-1 ring-orange-500",
+                                          !missingFields.includes('city') && !validationErrors.city && isFieldValid('city') && "border-green-500 focus:border-green-500"
+                                        )}
+                                      >
+                                        <SelectValue placeholder="Select city for this ZIP" />
+                                      </SelectTrigger>
+                                      <SelectContent>
+                                        {zipLookupPlaces.map((p) => (
+                                          <SelectItem key={`${p.city}-${p.stateAbbreviation}`} value={p.city}>
+                                            {p.city}
+                                          </SelectItem>
+                                        ))}
+                                      </SelectContent>
+                                    </Select>
+                                  ) : (
+                                    <Input 
+                                      id="city"
+                                      name="city"
+                                      autoComplete="address-level2"
+                                      value={formData.city}
+                                      onChange={(e) => {
+                                        const cityValue = e.target.value;
+                                        setFormData(prev => ({ ...prev, city: cityValue }));
+                                        if (formData.state && cityValue) {
+                                          const validation = validateCityState(cityValue, formData.state);
+                                          if (!validation.isValid) {
+                                            setValidationErrors(prev => ({ ...prev, city: validation.message }));
+                                          } else {
+                                            setValidationErrors(prev => {
+                                              const newErrors = { ...prev };
+                                              delete newErrors.city;
+                                              return newErrors;
+                                            });
+                                          }
+                                        }
+                                      }}
+                                      onBlur={async () => {
+                                        if (formData.streetAddress && formData.city && formData.state && formData.zipCode) {
+                                          const result = await validateAddress(
+                                            formData.streetAddress,
+                                            formData.addressLine2,
+                                            formData.city,
+                                            formData.state,
+                                            formData.zipCode
+                                          );
+                                          if (result.suggestedAddress && !result.isValid) {
+                                            setSuggestedAddress(result.suggestedAddress);
+                                            setShowAddressSuggestion(true);
+                                          }
+                                        }
+                                      }}
+                                      placeholder="Enter your city"
+                                      className={cn(
+                                        "w-full transition-all duration-200",
+                                        (missingFields.includes('city') || validationErrors.city) && "border-orange-500 focus:border-orange-500 ring-1 ring-orange-500",
+                                        !missingFields.includes('city') && !validationErrors.city && isFieldValid('city') && "border-green-500 focus:border-green-500"
+                                      )}
+                                    />
+                                  )}
                                 </div>
                               </TooltipTrigger>
-                              {(missingFields.includes('zipCode') || validationErrors.zipCode) && (
+                              {(missingFields.includes('city') || validationErrors.city) && (
                                 <TooltipContent side="right" className="bg-orange-50 dark:bg-orange-950/30 border-orange-300 dark:border-orange-700">
                                   <div className="flex items-center gap-2">
                                     <AlertCircle className="h-4 w-4 text-orange-600 dark:text-orange-400" />
                                     <span className="text-sm text-orange-900 dark:text-orange-100">
-                                      {validationErrors.zipCode || "We need your zip code"}
+                                      {validationErrors.city || "Which city do you live in?"}
                                     </span>
                                   </div>
                                 </TooltipContent>
                               )}
                             </Tooltip>
                           </TooltipProvider>
+                        </div>
+                        </div>
+                        <div className="md:col-span-2 space-y-1">
+                          {!zipLookupLoading && formData.zipCode.length === 5 && isValidZipCode(formData.zipCode) && zipLookupPlaces.length > 0 && !validationErrors.zipCode && (
+                            <p className="text-xs text-green-700 dark:text-green-400 flex items-center gap-1.5">
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                              State and city filled from ZIP
+                              {zipLookupPlaces.length > 1 ? ` — choose your city (${zipLookupPlaces.length} options)` : ""}
+                            </p>
+                          )}
+                          <p className="text-xs text-muted-foreground">
+                            Type a valid 5-digit ZIP — state and city fill automatically (USPS-style data via Zippopotam). Or use street suggestions above and we’ll fill ZIP too.
+                          </p>
                         </div>
                       </div>
                     </div>

@@ -2,6 +2,8 @@
  * Validation utilities for form fields
  */
 
+import { lookupUsZip } from "@/services/zipLookup";
+
 /**
  * Format phone number to (XXX) XXX-XXXX format
  */
@@ -58,10 +60,24 @@ export interface AddressValidationResult {
   message?: string;
 }
 
+function normalizeToken(s: string): string {
+  return s.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function cityStateMatchesZipPlaces(
+  places: { city: string; stateAbbreviation: string }[],
+  city: string,
+  state: string
+): boolean {
+  const c = normalizeToken(city);
+  return places.some(
+    (p) => p.stateAbbreviation === state && normalizeToken(p.city) === c
+  );
+}
+
 /**
- * Validate address using USPS API (free tier)
- * Note: This is a placeholder - you'll need to sign up for a USPS API key
- * or use another service like SmartyStreets
+ * Validates US address: ZIP must exist; city + state must match ZIP data (Zippopotam).
+ * Optionally uses Photon (OpenStreetMap) to suggest a standardized street line when it differs.
  */
 export const validateAddress = async (
   streetAddress: string,
@@ -70,31 +86,89 @@ export const validateAddress = async (
   state: string,
   zipCode: string
 ): Promise<AddressValidationResult> => {
-  // Basic validation first
   if (!streetAddress || !city || !state || !zipCode) {
     return {
       isValid: false,
-      message: 'Please fill in all required address fields'
+      message: "Please fill in all required address fields",
     };
   }
 
   if (!isValidZipCode(zipCode)) {
     return {
       isValid: false,
-      message: 'Invalid zip code format'
+      message: "Invalid zip code format",
     };
   }
 
-  // For now, return basic validation
-  // TODO: Integrate with actual address validation API
-  // You can use services like:
-  // - USPS Address API (requires registration)
-  // - SmartyStreets (has free tier)
-  // - Google Maps Geocoding API
-  
-  return {
-    isValid: true
-  };
+  const zipResult = await lookupUsZip(zipCode);
+  if (!zipResult.ok) {
+    return {
+      isValid: false,
+      message: zipResult.error,
+    };
+  }
+
+  const { places } = zipResult;
+  if (!cityStateMatchesZipPlaces(places, city, state)) {
+    const first = places[0];
+    return {
+      isValid: false,
+      message: "City and state do not match this ZIP code",
+      suggestedAddress: {
+        streetAddress,
+        addressLine2,
+        city: first.city,
+        state: first.stateAbbreviation,
+        zipCode,
+      },
+    };
+  }
+
+  try {
+    const query = [streetAddress, addressLine2, city, state, zipCode, "USA"]
+      .filter(Boolean)
+      .join(", ");
+    const res = await fetch(
+      `https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&limit=1&lang=en`
+    );
+    if (res.ok) {
+      const data = (await res.json()) as {
+        features?: Array<{
+          properties?: {
+            housenumber?: string;
+            street?: string;
+            postcode?: string;
+          };
+        }>;
+      };
+      const props = data.features?.[0]?.properties;
+      if (props?.housenumber && props?.street) {
+        const pc = String(props.postcode ?? "")
+          .replace(/\D/g, "")
+          .slice(0, 5);
+        if (pc === zipCode) {
+          const line = `${props.housenumber} ${props.street}`.trim();
+          if (line && normalizeToken(line) !== normalizeToken(streetAddress)) {
+            return {
+              isValid: false,
+              message: "We found a suggested address that may be more accurate",
+              suggestedAddress: {
+                streetAddress: line,
+                addressLine2,
+                city,
+                state,
+                zipCode,
+              },
+            };
+          }
+        }
+      }
+    }
+  } catch {
+    // Geocode optional; ZIP + city/state already verified
+  }
+
+  return { isValid: true };
 };
 
 /**
